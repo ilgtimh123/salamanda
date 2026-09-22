@@ -85,7 +85,7 @@ class Controller:
         self._load_recovery_specs()
 
     def _load_recovery_specs(self) -> None:
-        for row in self.state.list_recoverable_plans():
+        for row in self.state.list_plan_snapshots_needed():
             try:
                 task = self.task_store.load(
                     row.repo_id,
