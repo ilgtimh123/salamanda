@@ -35,8 +35,8 @@ class StepSpec:
     max_attempts: int
     retry_delay_seconds: int
     success_exit_codes: tuple[int, ...]
-    when_step: str | None
-    when_exit_codes: tuple[int, ...]
+    when_step: str | None = None
+    when_exit_codes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
