@@ -559,20 +559,10 @@ def execute_plan_task(
                             step.resource_group,
                             abandoned_owner,
                         )
-                        if (
-                            step.idempotent
-                            and row.attempts < step.max_attempts
-                        ):
-                            state.mark_step_pending(
-                                repo_cfg.id,
-                                task.id,
-                                step.id,
-                                "execution handle lost; safe retry permitted",
-                            )
-                            continue
                         error = (
-                            f"step {step.id} execution handle was lost "
-                            "and the step is not safely retryable"
+                            f"step {step.id} execution handle cannot be "
+                            "reattached; automatic retry is refused because "
+                            "the prior process may still be running"
                         )
                         state.mark_step_failed(
                             repo_cfg.id,
