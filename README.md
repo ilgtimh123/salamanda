@@ -222,7 +222,7 @@ If GitHub push fails:
 - task commands are **not rerun**;
 - only result publication is retried;
 - retry count is persisted;
-- after the configured limit, the task becomes `needs_gpt` and the local outbox is retained.
+- after the normal fast-retry budget, publication degrades to a low-frequency retry loop while the local outbox is retained.
 
 This prevents "work completed locally but GPT never sees the result" from being confused with execution failure.
 
