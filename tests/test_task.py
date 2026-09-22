@@ -30,6 +30,7 @@ id = "verify"
 argv = ["python3", "-c", "print('verify')"]
 depends_on = ["prepare"]
 resource_group = "cpu-light"
+when = { step = "prepare", exit_codes = [0, 2] }
 +++
 # Goal
 Do it.
@@ -44,6 +45,8 @@ Do it.
             self.assertEqual(t.allowed_paths, ("src/**",))
             self.assertEqual([step.id for step in t.steps], ["prepare", "verify"])
             self.assertEqual(t.steps[1].depends_on, ("prepare",))
+            self.assertEqual(t.steps[1].when_step, "prepare")
+            self.assertEqual(t.steps[1].when_exit_codes, (0, 2))
             self.assertTrue(t.steps[0].idempotent)
             self.assertEqual(t.steps[0].max_attempts, 2)
             self.assertEqual(t.steps[0].success_exit_codes, (0, 2))
