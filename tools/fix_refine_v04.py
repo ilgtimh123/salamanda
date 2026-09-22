@@ -52,4 +52,15 @@ p.write_text(
     encoding="utf-8",
 )
 '''
-path.write_text(text[:second] + replacement + text[end:], encoding="utf-8")
+text = text[:second] + replacement + text[end:]
+text = text.replace(
+    '    @unittest.skipUnless(subprocess.run(["which", "git"], stdout=subprocess.DEVNULL).returncode == 0, "git required")',
+    '@unittest.skipUnless(subprocess.run(["which", "git"], stdout=subprocess.DEVNULL).returncode == 0, "git required")',
+    1,
+)
+text = text.replace(
+    '    class StatusPublicationTests(unittest.TestCase):',
+    'class StatusPublicationTests(unittest.TestCase):',
+    1,
+)
+path.write_text(text, encoding="utf-8")
