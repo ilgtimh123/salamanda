@@ -196,6 +196,18 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(manager.snapshot(), {"cpu-heavy": 1})
         self.assertEqual(manager.snapshot(), {})
 
+    def test_recovered_resource_reservation_can_be_released(self):
+        cfg = ExecutionConfig(
+            backend="direct",
+            resource_groups=(("default", 2), ("cpu-heavy", 1)),
+        )
+        manager = ResourceManager(cfg)
+        owner = manager.owner("repo", "task", "step", 1)
+        manager.reserve("cpu-heavy", owner)
+        self.assertEqual(manager.snapshot(), {"cpu-heavy": 1})
+        manager.release("cpu-heavy", owner)
+        self.assertEqual(manager.snapshot(), {})
+
 
 if __name__ == "__main__":
     unittest.main()
