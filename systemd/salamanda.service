@@ -11,6 +11,7 @@ Environment=SALAMANDA_CONFIG=CHANGE_ME_CONFIG
 ExecStart=CHANGE_ME_VENV/bin/salamanda run
 Restart=on-failure
 RestartSec=10
+TimeoutStopSec=15s
 NoNewPrivileges=true
 PrivateTmp=true
 
