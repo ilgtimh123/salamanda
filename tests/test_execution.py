@@ -1,10 +1,13 @@
 from pathlib import Path
+import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from salamanda.config import ExecutionConfig, RuntimeProfile
 from salamanda.executor import SystemdUserExecutor, build_environment
 from salamanda.resource import ResourceManager
+from salamanda.task import StepSpec
 
 
 class ExecutionTests(unittest.TestCase):
@@ -51,6 +54,53 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn("/", one)
         self.assertNotIn(":", one)
         self.assertLess(len(one), 220)
+
+    def test_systemd_executor_recovers_from_durable_runner_marker(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_path = root / "attempt-1" / "stdout.log"
+            log_path.parent.mkdir(parents=True)
+            marker = log_path.parent / "runner-result.json"
+            marker.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "returncode": 0,
+                        "started_at": "x",
+                        "finished_at": "y",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            executor = SystemdUserExecutor(
+                ExecutionConfig(backend="systemd-user")
+            )
+            step = StepSpec(
+                id="one",
+                argv=("/bin/true",),
+                cwd=".",
+                depends_on=(),
+                resource_group="default",
+                profile="default",
+                timeout_minutes=1,
+                idempotent=True,
+                max_attempts=2,
+                retry_delay_seconds=0,
+                success_exit_codes=(0,),
+            )
+            with patch.object(executor, "_journal_tail", return_value=""):
+                result = executor.run_or_resume(
+                    worktree=root,
+                    step=step,
+                    timeout_seconds=60,
+                    log_path=log_path,
+                    env_extra={},
+                    profile=RuntimeProfile(name="default"),
+                    unit_name="salamanda-test.service",
+                    resume=True,
+                )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.result, "success")
 
     def test_resource_manager_enforces_named_group_count(self):
         cfg = ExecutionConfig(
