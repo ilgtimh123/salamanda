@@ -279,24 +279,24 @@ def _publish_staged(
                 branch=branch,
             )
 
-        if publish_attempts >= cfg.controller.max_attempts:
-            fatal = (
-                f"{error}; publication exhausted "
-                f"max_attempts={cfg.controller.max_attempts}; "
-                "durable outbox retained locally"
-            )
-            state.mark_needs_gpt(repo_cfg.id, task.id, fatal)
-            return WorkResult(
-                completed=False,
-                error=fatal,
-                branch=branch,
-            )
-
         delays = cfg.controller.retry_backoff_seconds
         if delays:
             retry_after = delays[min(publish_attempts - 1, len(delays) - 1)]
         else:
             retry_after = 300
+
+        if publish_attempts >= cfg.controller.max_attempts:
+            # Do not make publication terminal: if GitHub has not received the
+            # result, GPT cannot observe a local NEEDS_GPT state. After the
+            # normal retry budget, degrade to a low-frequency retry loop while
+            # preserving the outbox and never rerunning execution.
+            retry_after = max(retry_after, 3600)
+            error = (
+                f"{error}; publication degraded after "
+                f"{publish_attempts} attempts; execution will not rerun; "
+                "retrying result delivery at low frequency"
+            )
+
         state.mark_publish_pending(
             repo_cfg.id,
             task.id,
