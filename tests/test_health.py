@@ -227,64 +227,64 @@ class HealthStateTests(unittest.TestCase):
                 state.close()
 
 
-        def test_restart_preserves_progress_stale_timer_and_does_not_change_execution_state(self):
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                worktree = root / "worktree"
-                worktree.mkdir()
-                progress = worktree / "runtime" / "progress.json"
-                progress.parent.mkdir()
-                progress.write_text('{"processed": 5, "total": 10}', encoding="utf-8")
+    def test_restart_preserves_progress_stale_timer_and_does_not_change_execution_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worktree = root / "worktree"
+            worktree.mkdir()
+            progress = worktree / "runtime" / "progress.json"
+            progress.parent.mkdir()
+            progress.write_text('{"processed": 5, "total": 10}', encoding="utf-8")
 
-                db_path = root / "state.sqlite3"
-                state = StateDB(db_path)
-                state.upsert_discovered("r", "TASK-R", "hash", "agent/TASK-R")
-                state.sync_steps("r", "TASK-R", ("scan",))
-                state.claim_task("r", "TASK-R", 2)
-                state.mark_step_running("r", "TASK-R", "scan")
-                state.update_step_health(
+            db_path = root / "state.sqlite3"
+            state = StateDB(db_path)
+            state.upsert_discovered("r", "TASK-R", "hash", "agent/TASK-R")
+            state.sync_steps("r", "TASK-R", ("scan",))
+            state.claim_task("r", "TASK-R", 2)
+            state.mark_step_running("r", "TASK-R", "scan")
+            state.update_step_health(
+                "r",
+                "TASK-R",
+                "scan",
+                "HEALTHY",
+                100,
+                json.dumps(
+                    {
+                        "progress": 5,
+                        "last_progress_change_at": 100,
+                    }
+                ),
+            )
+            state.close()
+
+            os.utime(progress, (200, 200))
+            reopened = StateDB(db_path)
+            try:
+                row = reopened.get_step("r", "TASK-R", "scan")
+                snapshot = sample_health(
+                    worktree=worktree,
+                    spec=spec(
+                        stale_after_seconds=30,
+                        progress_stale_after_seconds=50,
+                    ),
+                    started_at=row.started_at or 0,
+                    previous_json=row.progress_json,
+                    now=205,
+                )
+                reopened.update_step_health(
                     "r",
                     "TASK-R",
                     "scan",
-                    "HEALTHY",
-                    100,
-                    json.dumps(
-                        {
-                            "progress": 5,
-                            "last_progress_change_at": 100,
-                        }
-                    ),
+                    snapshot.health_status,
+                    snapshot.heartbeat_at,
+                    json.dumps(snapshot.to_dict()),
                 )
-                state.close()
-
-                os.utime(progress, (200, 200))
-                reopened = StateDB(db_path)
-                try:
-                    row = reopened.get_step("r", "TASK-R", "scan")
-                    snapshot = sample_health(
-                        worktree=worktree,
-                        spec=spec(
-                            stale_after_seconds=30,
-                            progress_stale_after_seconds=50,
-                        ),
-                        started_at=row.started_at or 0,
-                        previous_json=row.progress_json,
-                        now=205,
-                    )
-                    reopened.update_step_health(
-                        "r",
-                        "TASK-R",
-                        "scan",
-                        snapshot.health_status,
-                        snapshot.heartbeat_at,
-                        json.dumps(snapshot.to_dict()),
-                    )
-                    after = reopened.get_step("r", "TASK-R", "scan")
-                    self.assertEqual(snapshot.health_status, "STALLED")
-                    self.assertEqual(after.status, "running")
-                    self.assertEqual(after.health_status, "STALLED")
-                finally:
-                    reopened.close()
+                after = reopened.get_step("r", "TASK-R", "scan")
+                self.assertEqual(snapshot.health_status, "STALLED")
+                self.assertEqual(after.status, "running")
+                self.assertEqual(after.health_status, "STALLED")
+            finally:
+                reopened.close()
 
 
 @unittest.skipUnless(subprocess.run(["which", "git"], stdout=subprocess.DEVNULL).returncode == 0, "git required")
