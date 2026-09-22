@@ -70,6 +70,8 @@ One-shot mode for debugging:
 salamanda --config config.toml once
 ```
 
+Private repositories require Git credentials for the daemon user; see [`docs/AUTH.md`](docs/AUTH.md). Keep credentials outside the repo/task files.
+
 Persistent systemd install:
 
 ```bash
