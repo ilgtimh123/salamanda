@@ -24,6 +24,36 @@ class StateTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_changed_git_task_does_not_replace_running_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered(
+                    "r", "TASK-RUN", "original", "agent/TASK-RUN"
+                )
+                db.sync_steps("r", "TASK-RUN", ("one",))
+                self.assertEqual(
+                    db.claim_task("r", "TASK-RUN", 3),
+                    1,
+                )
+                db.mark_step_running("r", "TASK-RUN", "one", "unit-one")
+
+                row = db.upsert_discovered(
+                    "r", "TASK-RUN", "modified", "agent/TASK-RUN"
+                )
+                self.assertEqual(row.status, "running")
+                self.assertEqual(row.spec_hash, "original")
+                self.assertIn(
+                    "immutable task identity violation",
+                    row.last_error or "",
+                )
+                self.assertEqual(
+                    db.get_step("r", "TASK-RUN", "one").status,
+                    "running",
+                )
+            finally:
+                db.close()
+
     def test_recover_running_after_restart(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.db")
