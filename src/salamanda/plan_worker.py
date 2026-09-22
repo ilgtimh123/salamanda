@@ -658,6 +658,35 @@ def execute_plan_task(
                         step.id,
                         step_attempt,
                     )
+                resource_owner = resources.owner(
+                    repo_cfg.id,
+                    task.id,
+                    step.id,
+                    step_attempt,
+                )
+                if not resources.try_acquire(
+                    step.resource_group,
+                    resource_owner,
+                ):
+                    state.defer_running_plan(
+                        repo_cfg.id,
+                        task.id,
+                        1,
+                        (
+                            f"resource group {step.resource_group!r} "
+                            "is at capacity"
+                        ),
+                    )
+                    return WorkResult(
+                        completed=False,
+                        error=(
+                            f"step {step.id} queued for resource group "
+                            f"{step.resource_group}"
+                        ),
+                        branch=branch,
+                    )
+
+                if not resume:
                     state.mark_step_running(
                         repo_cfg.id,
                         task.id,
@@ -673,14 +702,21 @@ def execute_plan_task(
                     step_attempt,
                 )
                 if not resume:
-                    _write_attempt_start(
-                        attempt_root,
-                        task,
-                        step,
-                        step_attempt,
-                        unit_name,
-                        preflight,
-                    )
+                    try:
+                        _write_attempt_start(
+                            attempt_root,
+                            task,
+                            step,
+                            step_attempt,
+                            unit_name,
+                            preflight,
+                        )
+                    except Exception:
+                        resources.release(
+                            step.resource_group,
+                            resource_owner,
+                        )
+                        raise
 
                 timeout_minutes = (
                     step.timeout_minutes
@@ -688,32 +724,26 @@ def execute_plan_task(
                     or cfg.agent.timeout_minutes
                 )
                 try:
-                    resource_owner = resources.owner(
-                        repo_cfg.id,
-                        task.id,
-                        step.id,
-                        step_attempt,
+                    execution = executor.run_or_resume(
+                        worktree=worktree,
+                        step=step,
+                        timeout_seconds=timeout_minutes * 60,
+                        log_path=attempt_root / "stdout.log",
+                        env_extra={
+                            "SALAMANDA_REPO_ID": repo_cfg.id,
+                            "SALAMANDA_TASK_ID": task.id,
+                            "SALAMANDA_STEP_ID": step.id,
+                            "SALAMANDA_STEP_ATTEMPT": str(step_attempt),
+                        },
+                        profile=profile,
+                        unit_name=unit_name,
+                        resume=resume,
                     )
-                    with resources.acquire(
+                except ExecutionLost as exc:
+                    resources.release(
                         step.resource_group,
                         resource_owner,
-                    ):
-                        execution = executor.run_or_resume(
-                            worktree=worktree,
-                            step=step,
-                            timeout_seconds=timeout_minutes * 60,
-                            log_path=attempt_root / "stdout.log",
-                            env_extra={
-                                "SALAMANDA_REPO_ID": repo_cfg.id,
-                                "SALAMANDA_TASK_ID": task.id,
-                                "SALAMANDA_STEP_ID": step.id,
-                                "SALAMANDA_STEP_ATTEMPT": str(step_attempt),
-                            },
-                            profile=profile,
-                            unit_name=unit_name,
-                            resume=resume,
-                        )
-                except ExecutionLost as exc:
+                    )
                     abandoned_owner = resources.owner(
                         repo_cfg.id,
                         task.id,
@@ -768,6 +798,10 @@ def execute_plan_task(
                         branch=branch,
                     )
                 except Exception as exc:
+                    resources.release(
+                        step.resource_group,
+                        resource_owner,
+                    )
                     error = (
                         f"step {step.id} executor failed: "
                         f"{type(exc).__name__}: {exc}"
@@ -803,6 +837,11 @@ def execute_plan_task(
                         worktree=worktree,
                         branch=branch,
                     )
+
+                resources.release(
+                    step.resource_group,
+                    resource_owner,
+                )
 
                 successful = (
                     execution.returncode in step.success_exit_codes
