@@ -6,21 +6,21 @@ from salamanda.state import StateDB
 
 
 class StateTests(unittest.TestCase):
-    def test_changed_spec_requeues_nonrunning_task(self):
+    def test_changed_spec_is_rejected_as_immutable_id_conflict(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.db")
             try:
                 r = db.upsert_discovered("r", "TASK-1", "aaa", "agent/TASK-1")
                 self.assertEqual(r.status, "pending")
                 db.sync_steps("r", "TASK-1", ("one",))
-                db.mark_step_running("r", "TASK-1", "one")
-                db.mark_step_succeeded("r", "TASK-1", "one")
-                db.mark_running("r", "TASK-1")
-                db.mark_failed("r", "TASK-1", "oops", None)
                 r2 = db.upsert_discovered("r", "TASK-1", "bbb", "agent/TASK-1")
-                self.assertEqual(r2.status, "pending")
-                self.assertEqual(r2.attempts, 0)
-                self.assertEqual(db.list_steps("r", "TASK-1"), [])
+                self.assertEqual(r2.status, "spec_conflict")
+                self.assertEqual(r2.spec_hash, "aaa")
+                self.assertIn("immutable task identity", r2.last_error or "")
+                self.assertEqual(
+                    [row.step_id for row in db.list_steps("r", "TASK-1")],
+                    ["one"],
+                )
             finally:
                 db.close()
 
