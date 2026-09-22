@@ -59,6 +59,24 @@ class StateDB:
         with self._lock:
             self._conn.close()
 
+    def recover_running(self) -> int:
+        """Move tasks left in running state by a crashed/restarted controller back to retry."""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE task_state
+                SET status='retry', next_retry_at=0,
+                    last_error=CASE
+                        WHEN last_error IS NULL OR last_error='' THEN 'controller restarted while task was running'
+                        ELSE last_error || '\ncontroller restarted while task was running'
+                    END,
+                    updated_at=?
+                WHERE status='running'
+                """,
+                (time.time(),),
+            )
+            return int(cur.rowcount)
+
     def update_repo(self, repo_id: str, sha: str | None, error: str | None = None) -> None:
         with self._lock, self._conn:
             self._conn.execute(
