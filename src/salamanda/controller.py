@@ -9,6 +9,7 @@ import time
 from .config import Config, RepoConfig
 from .gitops import GitRepo
 from .plan_worker import execute_plan_task
+from .resource import ResourceManager
 from .state import StateDB
 from .task import TaskSpec, parse_task
 from .worker import execute_task
@@ -32,9 +33,13 @@ class Controller:
         (root / "runs").mkdir(parents=True, exist_ok=True)
         (root / "artifacts").mkdir(parents=True, exist_ok=True)
         self.state = StateDB(root / "state.sqlite3")
-        recovered = self.state.recover_running()
+        recovered = self.state.recover_legacy_running()
         if recovered:
-            log.warning("recovered %d task(s) left running by a previous controller process", recovered)
+            log.warning(
+                "recovered %d legacy task(s) left running by a previous controller process",
+                recovered,
+            )
+        self.resources = ResourceManager(cfg.execution)
         self.pool = ThreadPoolExecutor(
             max_workers=cfg.controller.max_parallel_tasks,
             thread_name_prefix="salamanda-worker",
@@ -134,7 +139,15 @@ class Controller:
             capacity = self.cfg.controller.max_parallel_tasks - len(self.active)
             if capacity <= 0:
                 return
-            for row in self.state.list_ready(self.cfg.controller.max_attempts):
+            rows = self.state.list_ready(self.cfg.controller.max_attempts)
+            seen = {(row.repo_id, row.task_id) for row in rows}
+            for running in self.state.list_running_plans():
+                key = (running.repo_id, running.task_id)
+                if key not in seen:
+                    rows.append(running)
+                    seen.add(key)
+
+            for row in rows:
                 if capacity <= 0:
                     break
                 key = (row.repo_id, row.task_id)
@@ -145,16 +158,27 @@ class Controller:
                 if not task or not rr:
                     continue
 
-                worker = execute_plan_task if task.steps else execute_task
-                fut = self.pool.submit(
-                    worker,
-                    self.cfg,
-                    rr.cfg,
-                    rr.git,
-                    task,
-                    self.state,
-                    row.attempts,
-                )
+                if task.steps:
+                    fut = self.pool.submit(
+                        execute_plan_task,
+                        self.cfg,
+                        rr.cfg,
+                        rr.git,
+                        task,
+                        self.state,
+                        row.attempts,
+                        self.resources,
+                    )
+                else:
+                    fut = self.pool.submit(
+                        execute_task,
+                        self.cfg,
+                        rr.cfg,
+                        rr.git,
+                        task,
+                        self.state,
+                        row.attempts,
+                    )
                 self.active[key] = fut
                 self.active_repos.add(row.repo_id)
                 capacity -= 1
