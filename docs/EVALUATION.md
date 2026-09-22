@@ -51,10 +51,9 @@ min_rows = 95000
 # Objective
 
 Run the already-defined rescan pipeline and produce the requested reports.
-+++
 ```
 
-The closing `+++` after the Markdown body in the example above is illustrative text only; a real task has exactly one TOML front-matter block followed by Markdown.
+A real task has exactly one TOML front-matter block followed by Markdown instructions.
 
 ## Verdict model
 
