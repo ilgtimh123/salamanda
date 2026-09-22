@@ -1,0 +1,252 @@
+from pathlib import Path
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+
+from salamanda.gitops import GitRepo
+from salamanda.health import HealthMonitor, sample_health
+from salamanda.state import StateDB
+from salamanda.task import HealthSpec, parse_task
+
+
+def git(*args, cwd=None):
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=True,
+    ).stdout
+
+
+def spec(**overrides):
+    values = dict(
+        path="runtime/progress.json",
+        stale_after_seconds=30,
+        startup_grace_seconds=10,
+        poll_seconds=1.0,
+        progress_key="processed",
+        total_key="total",
+        phase_key="phase",
+        progress_stale_after_seconds=60,
+        status_publish_seconds=300,
+    )
+    values.update(overrides)
+    return HealthSpec(**values)
+
+
+class HealthSamplingTests(unittest.TestCase):
+    def test_missing_file_transitions_from_starting_to_stalled(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            starting = sample_health(
+                worktree=root,
+                spec=spec(),
+                started_at=100,
+                now=105,
+            )
+            self.assertEqual(starting.health_status, "STARTING")
+            stalled = sample_health(
+                worktree=root,
+                spec=spec(),
+                started_at=100,
+                now=111,
+            )
+            self.assertEqual(stalled.health_status, "STALLED")
+            self.assertEqual(stalled.heartbeat_status, "MISSING")
+
+    def test_fresh_json_reports_progress_and_percent(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "runtime" / "progress.json"
+            path.parent.mkdir()
+            path.write_text(
+                json.dumps({"processed": 25, "total": 100, "phase": "scan"}),
+                encoding="utf-8",
+            )
+            os.utime(path, (200, 200))
+            health = sample_health(
+                worktree=root,
+                spec=spec(),
+                started_at=100,
+                now=205,
+            )
+            self.assertEqual(health.health_status, "HEALTHY")
+            self.assertEqual(health.heartbeat_status, "FRESH")
+            self.assertEqual(health.progress, 25)
+            self.assertEqual(health.percent, 25.0)
+            self.assertEqual(health.phase, "scan")
+
+    def test_stale_heartbeat_is_stalled(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "runtime" / "progress.json"
+            path.parent.mkdir()
+            path.write_text('{"processed": 1, "total": 10}', encoding="utf-8")
+            os.utime(path, (100, 100))
+            health = sample_health(
+                worktree=root,
+                spec=spec(stale_after_seconds=20),
+                started_at=50,
+                now=130,
+            )
+            self.assertEqual(health.health_status, "STALLED")
+            self.assertEqual(health.heartbeat_status, "STALE")
+
+    def test_fresh_heartbeat_but_unchanged_progress_can_stall(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "runtime" / "progress.json"
+            path.parent.mkdir()
+            path.write_text('{"processed": 5, "total": 10}', encoding="utf-8")
+            os.utime(path, (200, 200))
+            previous = json.dumps(
+                {
+                    "progress": 5,
+                    "last_progress_change_at": 100,
+                }
+            )
+            health = sample_health(
+                worktree=root,
+                spec=spec(
+                    stale_after_seconds=30,
+                    progress_stale_after_seconds=50,
+                ),
+                started_at=50,
+                previous_json=previous,
+                now=205,
+            )
+            self.assertEqual(health.heartbeat_status, "FRESH")
+            self.assertEqual(health.progress_status, "UNCHANGED")
+            self.assertEqual(health.health_status, "STALLED")
+            self.assertIn("progress unchanged", health.reason)
+
+    def test_parser_accepts_health_and_rejects_unsafe_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good = root / "good.md"
+            good.write_text(
+                """+++
+id = "HEALTH-001"
+allowed_paths = ["**"]
+
+[[steps]]
+id = "scan"
+argv = ["true"]
+health = { path = "runtime/progress.json", stale_after_seconds = 60, progress_key = "processed", total_key = "total" }
++++
+body
+""",
+                encoding="utf-8",
+            )
+            task = parse_task(good)
+            self.assertIsNotNone(task.steps[0].health)
+            self.assertEqual(task.steps[0].health.path, "runtime/progress.json")
+
+            bad = root / "bad.md"
+            bad.write_text(
+                """+++
+id = "HEALTH-002"
+allowed_paths = ["**"]
+
+[[steps]]
+id = "scan"
+argv = ["true"]
+health = { path = "../secret.json", stale_after_seconds = 60 }
++++
+body
+""",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "safe relative path"):
+                parse_task(bad)
+
+
+class HealthStateTests(unittest.TestCase):
+    def test_monitor_persists_health_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worktree = root / "worktree"
+            worktree.mkdir()
+            progress = worktree / "runtime" / "progress.json"
+            progress.parent.mkdir()
+            progress.write_text(
+                json.dumps({"processed": 10, "total": 20}),
+                encoding="utf-8",
+            )
+
+            state = StateDB(root / "state.sqlite3")
+            try:
+                state.upsert_discovered("r", "TASK-H", "hash", "agent/TASK-H")
+                state.sync_steps("r", "TASK-H", ("scan",))
+                state.claim_task("r", "TASK-H", 2)
+                state.mark_step_running("r", "TASK-H", "scan")
+                row = state.get_step("r", "TASK-H", "scan")
+                monitor = HealthMonitor(
+                    worktree=worktree,
+                    spec=spec(stale_after_seconds=300),
+                    state=state,
+                    repo_id="r",
+                    task_id="TASK-H",
+                    step_id="scan",
+                    attempt_root=root / "artifacts",
+                    started_at=row.started_at or 0,
+                )
+                snapshot = monitor.poll_once()
+                persisted = state.get_step("r", "TASK-H", "scan")
+                self.assertEqual(persisted.health_status, "HEALTHY")
+                self.assertIsNotNone(persisted.progress_json)
+                self.assertEqual(json.loads(persisted.progress_json)["progress"], 10)
+                self.assertTrue((root / "artifacts" / "health.json").is_file())
+                self.assertEqual(snapshot.percent, 50.0)
+            finally:
+                state.close()
+
+
+@unittest.skipUnless(subprocess.run(["which", "git"], stdout=subprocess.DEVNULL).returncode == 0, "git required")
+class StatusPublicationTests(unittest.TestCase):
+    def test_status_is_published_to_dedicated_branch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            remote = root / "remote.git"
+            seed = root / "seed"
+            git("init", "--bare", str(remote))
+            git("init", "-b", "main", str(seed))
+            git("config", "user.name", "Test", cwd=seed)
+            git("config", "user.email", "test@example.invalid", cwd=seed)
+            (seed / "README.md").write_text("seed\n", encoding="utf-8")
+            git("add", "README.md", cwd=seed)
+            git("commit", "-m", "seed", cwd=seed)
+            git("remote", "add", "origin", str(remote), cwd=seed)
+            git("push", "-u", "origin", "main", cwd=seed)
+            git("symbolic-ref", "HEAD", "refs/heads/main", cwd=remote)
+
+            repo = GitRepo(root / "repo", str(remote), "main")
+            payload = {
+                "schema": 1,
+                "task_id": "TASK-LIVE",
+                "health": {"health_status": "STALLED", "percent": 42.0},
+            }
+            branch = repo.publish_status(
+                "TASK-LIVE",
+                payload,
+                "main",
+                root / "status-clones",
+            )
+            self.assertEqual(branch, "status/TASK-LIVE")
+
+            verify = root / "verify"
+            git("clone", "--branch", branch, str(remote), str(verify))
+            stored = json.loads(
+                (verify / ".agent" / "status" / "TASK-LIVE.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(stored["health"]["health_status"], "STALLED")
+
+
+if __name__ == "__main__":
+    unittest.main()

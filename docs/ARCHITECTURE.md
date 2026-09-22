@@ -252,3 +252,22 @@ GitHub receives compact structured results and summaries. This lowers GPT contex
 The old coding-agent/Ollama path is retained only for migration. It is not part of the preferred architecture.
 
 No new orchestration feature should depend on a local LLM.
+## Long-job health model
+
+Process liveness is not treated as proof of forward progress. Salamanda therefore tracks three independent concepts for a health-enabled step:
+
+1. execution state (`pending/running/succeeded/...`);
+2. heartbeat freshness (`MISSING/FRESH/STALE`);
+3. progress movement (`NOT_CONFIGURED/UNKNOWN/OBSERVED/ADVANCING/UNCHANGED`).
+
+The derived health state is `STARTING`, `HEALTHY`, `STALLED`, or `UNKNOWN`.
+
+The monitor runs beside the blocking executor and stores each snapshot in SQLite plus the attempt artifact directory. After controller restart, a reattached systemd job receives a new monitor which starts from the persisted snapshot, so the last progress-change timestamp is not lost.
+
+A stale health observation does not terminate the job. Automatic termination would turn a monitoring heuristic into a reasoning policy, which belongs in the GPT-authored task contract rather than the executor.
+
+### Live Git status
+
+Health-enabled tasks publish a compact sanitized snapshot on `status/<TASK-ID>` under `.agent/status/<TASK-ID>.json`. The status publisher uses a separate clone from execution worktrees, preventing a periodic status commit from racing files modified by the running task.
+
+A health-state transition is published immediately; otherwise updates follow `status_publish_seconds`. Publication failure never stops the underlying job and is recorded locally for retry on the next health observation.
