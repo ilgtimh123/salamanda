@@ -33,7 +33,12 @@ def _read_env_file(path: str | None) -> dict[str, str]:
                 f"invalid env_file syntax in {file} at line {line_number}"
             )
         key, value = line.split("=", 1)
-        values[key.strip()] = value
+        key = key.strip()
+        if not key or "\x00" in key or "\x00" in value:
+            raise ValueError(
+                f"invalid env_file entry in {file} at line {line_number}"
+            )
+        values[key] = value
     return values
 
 
