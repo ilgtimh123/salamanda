@@ -6,6 +6,7 @@ on:
       - feature/long-job-health-v0.4
     paths:
       - tools/refine_v04.py
+      - tools/fix_refine_v04.py
       - .github/workflows/refine-v04.yml
 
 permissions:
@@ -27,7 +28,10 @@ jobs:
           fetch-depth: 0
 
       - name: Apply refinements
-        run: python3 tools/refine_v04.py
+        run: |
+          python3 tools/fix_refine_v04.py
+          python3 tools/refine_v04.py
+          rm -f tools/fix_refine_v04.py
 
       - name: Compile
         run: python3 -m compileall -q src tests
