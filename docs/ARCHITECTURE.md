@@ -96,6 +96,16 @@ This serves two purposes:
 
 Reusing a task ID with a different hash creates `spec_conflict`.
 
+## Source snapshot pinning
+
+A deterministic task needs both an immutable task specification and an immutable code baseline.
+
+For the normal configured repository branch, discovery stores the current commit SHA in SQLite. Step-mode execution creates a new task worktree from that pinned SHA, not from whatever `main` happens to contain when the queue later reaches the task.
+
+This prevents queue delay from changing the code being operated on.
+
+An explicit task `base_branch` remains an intentional branch-based override.
+
 ## Step compiler contract
 
 Each step is declarative data:
