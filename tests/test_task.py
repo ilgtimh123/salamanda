@@ -23,6 +23,7 @@ argv = ["python3", "-c", "print('ok')"]
 cwd = "."
 idempotent = true
 max_attempts = 2
+success_exit_codes = [0, 2]
 
 [[steps]]
 id = "verify"
@@ -45,6 +46,7 @@ Do it.
             self.assertEqual(t.steps[1].depends_on, ("prepare",))
             self.assertTrue(t.steps[0].idempotent)
             self.assertEqual(t.steps[0].max_attempts, 2)
+            self.assertEqual(t.steps[0].success_exit_codes, (0, 2))
             self.assertIn("# Goal", t.body)
 
     def test_reject_invalid_id(self):
