@@ -7,8 +7,9 @@ import time
 
 from .config import Config, RepoConfig
 from .evaluation import EvaluationReport, render_summary, run_evaluators
-from .executor import ExecutionLost, build_executor
+from .executor import ExecutionLost, build_executor, preflight_step
 from .gitops import GitRepo
+from .outbox import Publication, ResultOutbox
 from .resource import ResourceManager
 from .state import StateDB
 from .task import StepSpec, TaskSpec
@@ -62,6 +63,7 @@ def _write_attempt_start(
     step: StepSpec,
     attempt: int,
     unit_name: str | None,
+    preflight: dict[str, str],
 ) -> None:
     root.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -71,9 +73,12 @@ def _write_attempt_start(
         "attempt": attempt,
         "argv": list(step.argv),
         "cwd": step.cwd,
+        "resolved_cwd": preflight["cwd"],
+        "resolved_executable": preflight["executable"],
         "profile": step.profile,
         "resource_group": step.resource_group,
         "idempotent": step.idempotent,
+        "success_exit_codes": list(step.success_exit_codes),
         "unit_name": unit_name,
         "started_at": _utcnow(),
     }
@@ -85,6 +90,7 @@ def _write_attempt_start(
 
 
 def _write_attempt_finish(root: Path, result, status: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
     (root / "status").write_text(status + "\n", encoding="utf-8")
     (root / "rc").write_text(str(result.returncode) + "\n", encoding="utf-8")
     payload = {
@@ -103,46 +109,227 @@ def _write_attempt_finish(root: Path, result, status: str) -> None:
     )
 
 
-def _write_summary(
-    worktree: Path,
+def _step_payload(
+    state: StateDB,
+    repo_id: str,
+    task_id: str,
+) -> list[dict]:
+    rows = state.list_steps(repo_id, task_id)
+    return [
+        {
+            "step_id": row.step_id,
+            "status": row.status,
+            "attempts": row.attempts,
+            "unit_name": row.unit_name,
+            "exit_code": row.exit_code,
+            "last_error": row.last_error,
+        }
+        for row in rows
+    ]
+
+
+def _summary_text(
     task: TaskSpec,
     repo_id: str,
     status: str,
     report: EvaluationReport,
-    step_rows: list[dict],
-) -> None:
-    path = worktree / ".agent" / "results" / f"{task.id}.summary.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = render_summary(task.id, repo_id, status, report, list(task.test_commands))
+    steps: list[dict],
+    error: str | None = None,
+) -> str:
+    text = render_summary(
+        task.id,
+        repo_id,
+        status,
+        report,
+        list(task.test_commands),
+    )
     text += "\n## Execution steps\n\n"
     text += "| Step | Status | Attempts | Exit |\n|---|---|---:|---:|\n"
-    for row in step_rows:
+    for row in steps:
         exit_value = "" if row["exit_code"] is None else str(row["exit_code"])
         text += (
-            f"| `{row['step_id']}` | **{row['status']}** | "
+            f"| {row['step_id']} | **{row['status']}** | "
             f"{row['attempts']} | {exit_value} |\n"
         )
-    path.write_text(text, encoding="utf-8")
+    if error:
+        clean = error.replace("\x00", "")[-12000:]
+        text += "\n## Reason GPT is needed\n\n"
+        text += clean + "\n"
+    return text
 
 
-def _terminal_step_failure(
+def _failure_report() -> EvaluationReport:
+    return EvaluationReport(verdict="FAIL", results=())
+
+
+def _stage_publication(
+    *,
+    cfg: Config,
+    repo_cfg: RepoConfig,
+    task: TaskSpec,
     state: StateDB,
-    repo_id: str,
-    task_id: str,
-    step: StepSpec,
-    exit_code: int | None,
-    error: str,
-) -> WorkResult:
-    state.mark_step_failed(
-        repo_id,
-        task_id,
-        step.id,
-        exit_code,
-        error,
-        status="needs_gpt",
+    outbox: ResultOutbox,
+    final_status: str,
+    payload: dict,
+    summary: str,
+    commit_message: str,
+    preserve_worktree_changes: bool,
+    error: str | None = None,
+) -> None:
+    outbox.stage(
+        repo_cfg.id,
+        task.id,
+        Publication(
+            final_status=final_status,
+            payload=payload,
+            summary=summary,
+            commit_message=commit_message,
+            preserve_worktree_changes=preserve_worktree_changes,
+        ),
     )
-    state.mark_needs_gpt(repo_id, task_id, error)
-    return WorkResult(completed=False, error=error)
+    state.mark_publish_pending(
+        repo_cfg.id,
+        task.id,
+        error=error,
+        retry_after=0,
+    )
+
+
+def _publish_staged(
+    *,
+    cfg: Config,
+    repo_cfg: RepoConfig,
+    repo: GitRepo,
+    task: TaskSpec,
+    state: StateDB,
+    outbox: ResultOutbox,
+    worktree: Path,
+    branch: str,
+) -> WorkResult:
+    publication = outbox.load(repo_cfg.id, task.id)
+    if publication is None:
+        error = "publish_pending task has no durable result outbox entry"
+        state.mark_needs_gpt(repo_cfg.id, task.id, error)
+        return WorkResult(completed=False, error=error, branch=branch)
+
+    try:
+        if not publication.preserve_worktree_changes:
+            repo.reset_worktree(worktree)
+        else:
+            changed = repo.changed_paths(worktree)
+            bad = repo.validate_paths(changed, task.allowed_paths)
+            if bad:
+                raise RuntimeError(
+                    "publication refused because worktree contains out-of-scope paths: "
+                    + ", ".join(bad)
+                )
+
+        repo.write_result(worktree, task.id, publication.payload)
+        summary_path = worktree / ".agent" / "results" / f"{task.id}.summary.md"
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(publication.summary, encoding="utf-8")
+
+        commit = repo.commit_and_push(
+            worktree,
+            branch,
+            publication.commit_message,
+        )
+
+        if publication.final_status in {
+            "completed",
+            "completed_with_warnings",
+        }:
+            state.mark_completed(repo_cfg.id, task.id, branch)
+            completed = True
+            error = None
+        else:
+            error = str(
+                publication.payload.get("error")
+                or "GPT review required"
+            )
+            state.mark_needs_gpt(repo_cfg.id, task.id, error)
+            completed = False
+
+        outbox.remove(repo_cfg.id, task.id)
+        return WorkResult(
+            completed=completed,
+            error=error,
+            branch=branch,
+            commit=commit,
+        )
+    except Exception as exc:
+        error = f"result publication failed: {type(exc).__name__}: {exc}"
+        delays = cfg.controller.retry_backoff_seconds
+        retry_after = delays[0] if delays else 300
+        state.mark_publish_pending(
+            repo_cfg.id,
+            task.id,
+            error=error,
+            retry_after=retry_after,
+        )
+        return WorkResult(
+            completed=False,
+            error=error,
+            branch=branch,
+        )
+
+
+def _terminal_failure(
+    *,
+    cfg: Config,
+    repo_cfg: RepoConfig,
+    task: TaskSpec,
+    state: StateDB,
+    outbox: ResultOutbox,
+    attempt: int,
+    branch: str,
+    base_branch: str,
+    error: str,
+    changed_paths: list[str],
+    preserve_worktree_changes: bool,
+    out_of_scope_paths: list[str] | None = None,
+) -> None:
+    steps = _step_payload(state, repo_cfg.id, task.id)
+    report = _failure_report()
+    payload = {
+        "schema": 3,
+        "task_id": task.id,
+        "task_hash": task.spec_hash,
+        "repo_id": repo_cfg.id,
+        "execution_mode": "steps",
+        "execution_backend": cfg.execution.backend,
+        "status": "needs_gpt",
+        "attempt": attempt,
+        "failed_at": _utcnow(),
+        "branch": branch,
+        "base_branch": base_branch,
+        "error": error[-16000:],
+        "changed_paths": changed_paths,
+        "out_of_scope_paths": out_of_scope_paths or [],
+        "steps": steps,
+        "evaluation": report.to_dict(),
+    }
+    summary = _summary_text(
+        task,
+        repo_cfg.id,
+        "needs_gpt",
+        report,
+        steps,
+        error,
+    )
+    _stage_publication(
+        cfg=cfg,
+        repo_cfg=repo_cfg,
+        task=task,
+        state=state,
+        outbox=outbox,
+        final_status="needs_gpt",
+        payload=payload,
+        summary=summary,
+        commit_message=f"agent({task.id}): report NEEDS_GPT",
+        preserve_worktree_changes=preserve_worktree_changes,
+        error=error,
+    )
 
 
 def execute_plan_task(
@@ -155,49 +342,152 @@ def execute_plan_task(
     resources: ResourceManager,
 ) -> WorkResult:
     task_row = state.get_task(repo_cfg.id, task.id)
-    if task_row.status == "running":
-        attempt = max(1, task_row.attempts)
-    else:
-        attempt = state.mark_running(repo_cfg.id, task.id)
-
+    attempt = max(1, task_row.attempts, attempts_before)
     base_branch = task.base_branch or repo_cfg.branch
     run_root = cfg.controller.workspace_root / "runs" / repo_cfg.id
     branch = task.result_branch
-    worktree: Path | None = None
-    evaluation_report: EvaluationReport | None = None
+    outbox = ResultOutbox(cfg.controller.workspace_root / "outbox")
     executor = build_executor(cfg.execution)
 
     try:
-        worktree = repo.prepare_task_worktree(task.id, branch, base_branch, run_root)
+        worktree = repo.prepare_task_worktree(
+            task.id,
+            branch,
+            base_branch,
+            run_root,
+        )
+    except Exception as exc:
+        error = f"worktree preparation failed: {type(exc).__name__}: {exc}"
+        state.mark_needs_gpt(repo_cfg.id, task.id, error)
+        return WorkResult(
+            completed=False,
+            error=error,
+            branch=branch,
+        )
+
+    if task_row.status == "publish_pending":
+        return _publish_staged(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            repo=repo,
+            task=task,
+            state=state,
+            outbox=outbox,
+            worktree=worktree,
+            branch=branch,
+        )
+
+    try:
         ordered = _topological_steps(task)
 
         for step in ordered:
             try:
                 profile = cfg.profile(step.profile)
-            except KeyError:
-                error = f"step {step.id} references unknown runtime profile {step.profile!r}"
-                state.mark_needs_gpt(repo_cfg.id, task.id, error)
-                return WorkResult(completed=False, error=error, branch=branch)
+                preflight = preflight_step(
+                    worktree,
+                    step,
+                    profile,
+                )
+            except Exception as exc:
+                error = (
+                    f"step {step.id} preflight failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                changed = repo.changed_paths(worktree)
+                bad = repo.validate_paths(changed, task.allowed_paths)
+                _terminal_failure(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    task=task,
+                    state=state,
+                    outbox=outbox,
+                    attempt=attempt,
+                    branch=branch,
+                    base_branch=base_branch,
+                    error=error,
+                    changed_paths=changed,
+                    preserve_worktree_changes=not bool(bad),
+                    out_of_scope_paths=bad,
+                )
+                return _publish_staged(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    repo=repo,
+                    task=task,
+                    state=state,
+                    outbox=outbox,
+                    worktree=worktree,
+                    branch=branch,
+                )
 
             row = state.get_step(repo_cfg.id, task.id, step.id)
             if row.status == "succeeded":
                 if row.unit_name:
                     executor.cleanup(row.unit_name)
                 continue
-            if row.status in {"needs_gpt", "failed"} and row.attempts >= step.max_attempts:
+
+            if (
+                row.status in {"needs_gpt", "failed"}
+                and row.attempts >= step.max_attempts
+            ):
                 error = row.last_error or f"step {step.id} previously failed"
-                state.mark_needs_gpt(repo_cfg.id, task.id, error)
-                return WorkResult(completed=False, error=error, branch=branch)
+                changed = repo.changed_paths(worktree)
+                bad = repo.validate_paths(changed, task.allowed_paths)
+                _terminal_failure(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    task=task,
+                    state=state,
+                    outbox=outbox,
+                    attempt=attempt,
+                    branch=branch,
+                    base_branch=base_branch,
+                    error=error,
+                    changed_paths=changed,
+                    preserve_worktree_changes=not bool(bad),
+                    out_of_scope_paths=bad,
+                )
+                return _publish_staged(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    repo=repo,
+                    task=task,
+                    state=state,
+                    outbox=outbox,
+                    worktree=worktree,
+                    branch=branch,
+                )
 
             for dep in step.depends_on:
                 dep_row = state.get_step(repo_cfg.id, task.id, dep)
                 if dep_row.status != "succeeded":
                     error = (
-                        f"step {step.id} blocked because dependency {dep} "
-                        f"is {dep_row.status}"
+                        f"step {step.id} blocked because dependency "
+                        f"{dep} is {dep_row.status}"
                     )
-                    state.mark_needs_gpt(repo_cfg.id, task.id, error)
-                    return WorkResult(completed=False, error=error, branch=branch)
+                    _terminal_failure(
+                        cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        task=task,
+                        state=state,
+                        outbox=outbox,
+                        attempt=attempt,
+                        branch=branch,
+                        base_branch=base_branch,
+                        error=error,
+                        changed_paths=repo.changed_paths(worktree),
+                        preserve_worktree_changes=True,
+                    )
+                    return _publish_staged(
+                        cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        repo=repo,
+                        task=task,
+                        state=state,
+                        outbox=outbox,
+                        worktree=worktree,
+                        branch=branch,
+                    )
 
             while True:
                 row = state.get_step(repo_cfg.id, task.id, step.id)
@@ -205,7 +495,10 @@ def execute_plan_task(
 
                 if resume:
                     if not executor.supports_reattach or not row.unit_name:
-                        if step.idempotent and row.attempts < step.max_attempts:
+                        if (
+                            step.idempotent
+                            and row.attempts < step.max_attempts
+                        ):
                             state.mark_step_pending(
                                 repo_cfg.id,
                                 task.id,
@@ -214,20 +507,38 @@ def execute_plan_task(
                             )
                             continue
                         error = (
-                            f"step {step.id} execution handle was lost and "
-                            f"the step is not safely retryable"
+                            f"step {step.id} execution handle was lost "
+                            "and the step is not safely retryable"
                         )
-                        result = _terminal_step_failure(
-                            state,
+                        state.mark_step_failed(
                             repo_cfg.id,
                             task.id,
-                            step,
+                            step.id,
                             row.exit_code,
                             error,
+                            status="needs_gpt",
                         )
-                        return WorkResult(
-                            completed=result.completed,
-                            error=result.error,
+                        _terminal_failure(
+                            cfg=cfg,
+                            repo_cfg=repo_cfg,
+                            task=task,
+                            state=state,
+                            outbox=outbox,
+                            attempt=attempt,
+                            branch=branch,
+                            base_branch=base_branch,
+                            error=error,
+                            changed_paths=repo.changed_paths(worktree),
+                            preserve_worktree_changes=True,
+                        )
+                        return _publish_staged(
+                            cfg=cfg,
+                            repo_cfg=repo_cfg,
+                            repo=repo,
+                            task=task,
+                            state=state,
+                            outbox=outbox,
+                            worktree=worktree,
                             branch=branch,
                         )
                     step_attempt = row.attempts
@@ -235,22 +546,41 @@ def execute_plan_task(
                 else:
                     if row.attempts >= step.max_attempts:
                         error = (
-                            f"step {step.id} exhausted max_attempts="
-                            f"{step.max_attempts}"
+                            f"step {step.id} exhausted "
+                            f"max_attempts={step.max_attempts}"
                         )
-                        result = _terminal_step_failure(
-                            state,
+                        state.mark_step_failed(
                             repo_cfg.id,
                             task.id,
-                            step,
+                            step.id,
                             row.exit_code,
                             error,
+                            status="needs_gpt",
                         )
-                        return WorkResult(
-                            completed=result.completed,
-                            error=result.error,
+                        _terminal_failure(
+                            cfg=cfg,
+                            repo_cfg=repo_cfg,
+                            task=task,
+                            state=state,
+                            outbox=outbox,
+                            attempt=attempt,
+                            branch=branch,
+                            base_branch=base_branch,
+                            error=error,
+                            changed_paths=repo.changed_paths(worktree),
+                            preserve_worktree_changes=True,
+                        )
+                        return _publish_staged(
+                            cfg=cfg,
+                            repo_cfg=repo_cfg,
+                            repo=repo,
+                            task=task,
+                            state=state,
+                            outbox=outbox,
+                            worktree=worktree,
                             branch=branch,
                         )
+
                     step_attempt = row.attempts + 1
                     unit_name = executor.make_unit_name(
                         repo_cfg.id,
@@ -279,6 +609,7 @@ def execute_plan_task(
                         step,
                         step_attempt,
                         unit_name,
+                        preflight,
                     )
 
                 timeout_minutes = (
@@ -304,7 +635,10 @@ def execute_plan_task(
                             resume=resume,
                         )
                 except ExecutionLost as exc:
-                    if step.idempotent and row.attempts < step.max_attempts:
+                    if (
+                        step.idempotent
+                        and row.attempts < step.max_attempts
+                    ):
                         state.mark_step_pending(
                             repo_cfg.id,
                             task.id,
@@ -313,41 +647,149 @@ def execute_plan_task(
                         )
                         continue
                     error = str(exc)
-                    result = _terminal_step_failure(
-                        state,
+                    state.mark_step_failed(
                         repo_cfg.id,
                         task.id,
-                        step,
+                        step.id,
                         row.exit_code,
                         error,
+                        status="needs_gpt",
                     )
-                    return WorkResult(
-                        completed=result.completed,
-                        error=result.error,
+                    _terminal_failure(
+                        cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        task=task,
+                        state=state,
+                        outbox=outbox,
+                        attempt=attempt,
+                        branch=branch,
+                        base_branch=base_branch,
+                        error=error,
+                        changed_paths=repo.changed_paths(worktree),
+                        preserve_worktree_changes=True,
+                    )
+                    return _publish_staged(
+                        cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        repo=repo,
+                        task=task,
+                        state=state,
+                        outbox=outbox,
+                        worktree=worktree,
+                        branch=branch,
+                    )
+                except Exception as exc:
+                    error = (
+                        f"step {step.id} executor failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    state.mark_step_failed(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        None,
+                        error,
+                        status="needs_gpt",
+                    )
+                    _terminal_failure(
+                        cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        task=task,
+                        state=state,
+                        outbox=outbox,
+                        attempt=attempt,
+                        branch=branch,
+                        base_branch=base_branch,
+                        error=error,
+                        changed_paths=repo.changed_paths(worktree),
+                        preserve_worktree_changes=True,
+                    )
+                    return _publish_staged(
+                        cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        repo=repo,
+                        task=task,
+                        state=state,
+                        outbox=outbox,
+                        worktree=worktree,
                         branch=branch,
                     )
 
                 successful = (
-                    execution.returncode == 0
+                    execution.returncode in step.success_exit_codes
                     and not execution.timed_out
                     and execution.result in {None, "success"}
                 )
+
                 if successful:
-                    # Persist success before deleting the systemd evidence.
+                    changed = repo.changed_paths(worktree)
+                    bad = repo.validate_paths(
+                        changed,
+                        task.allowed_paths,
+                    )
+                    if bad:
+                        error = (
+                            f"step {step.id} changed paths outside allowed_paths: "
+                            + ", ".join(bad)
+                        )
+                        state.mark_step_failed(
+                            repo_cfg.id,
+                            task.id,
+                            step.id,
+                            execution.returncode,
+                            error,
+                            status="needs_gpt",
+                        )
+                        _write_attempt_finish(
+                            attempt_root,
+                            execution,
+                            "needs_gpt",
+                        )
+                        executor.cleanup(execution.unit_name)
+                        _terminal_failure(
+                            cfg=cfg,
+                            repo_cfg=repo_cfg,
+                            task=task,
+                            state=state,
+                            outbox=outbox,
+                            attempt=attempt,
+                            branch=branch,
+                            base_branch=base_branch,
+                            error=error,
+                            changed_paths=changed,
+                            preserve_worktree_changes=False,
+                            out_of_scope_paths=bad,
+                        )
+                        return _publish_staged(
+                            cfg=cfg,
+                            repo_cfg=repo_cfg,
+                            repo=repo,
+                            task=task,
+                            state=state,
+                            outbox=outbox,
+                            worktree=worktree,
+                            branch=branch,
+                        )
+
                     state.mark_step_succeeded(
                         repo_cfg.id,
                         task.id,
                         step.id,
                         execution.returncode,
                     )
-                    _write_attempt_finish(attempt_root, execution, "succeeded")
+                    _write_attempt_finish(
+                        attempt_root,
+                        execution,
+                        "succeeded",
+                    )
                     executor.cleanup(execution.unit_name)
                     break
 
                 error = (
                     f"step {step.id} exited {execution.returncode}"
                     f"{' after timeout' if execution.timed_out else ''}"
-                    f" result={execution.result}\n"
+                    f" result={execution.result}; "
+                    f"success_exit_codes={list(step.success_exit_codes)}\n"
                     f"{execution.output_tail[-12000:]}"
                 )
                 state.mark_step_failed(
@@ -357,11 +799,22 @@ def execute_plan_task(
                     execution.returncode,
                     error,
                 )
-                _write_attempt_finish(attempt_root, execution, "failed")
+                _write_attempt_finish(
+                    attempt_root,
+                    execution,
+                    "failed",
+                )
                 executor.cleanup(execution.unit_name)
 
-                latest = state.get_step(repo_cfg.id, task.id, step.id)
-                if step.idempotent and latest.attempts < step.max_attempts:
+                latest = state.get_step(
+                    repo_cfg.id,
+                    task.id,
+                    step.id,
+                )
+                if (
+                    step.idempotent
+                    and latest.attempts < step.max_attempts
+                ):
                     if step.retry_delay_seconds:
                         time.sleep(step.retry_delay_seconds)
                     state.mark_step_pending(
@@ -372,42 +825,85 @@ def execute_plan_task(
                     )
                     continue
 
-                result = _terminal_step_failure(
-                    state,
+                state.mark_step_failed(
                     repo_cfg.id,
                     task.id,
-                    step,
+                    step.id,
                     execution.returncode,
                     error,
+                    status="needs_gpt",
                 )
-                return WorkResult(
-                    completed=result.completed,
-                    error=result.error,
+                changed = repo.changed_paths(worktree)
+                bad = repo.validate_paths(
+                    changed,
+                    task.allowed_paths,
+                )
+                _terminal_failure(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    task=task,
+                    state=state,
+                    outbox=outbox,
+                    attempt=attempt,
+                    branch=branch,
+                    base_branch=base_branch,
+                    error=error,
+                    changed_paths=changed,
+                    preserve_worktree_changes=not bool(bad),
+                    out_of_scope_paths=bad,
+                )
+                return _publish_staged(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    repo=repo,
+                    task=task,
+                    state=state,
+                    outbox=outbox,
+                    worktree=worktree,
                     branch=branch,
                 )
 
         changed = repo.changed_paths(worktree)
-        bad = repo.validate_paths(changed, task.allowed_paths)
+        bad = repo.validate_paths(
+            changed,
+            task.allowed_paths,
+        )
         if bad:
             raise RuntimeError(
-                "step plan changed paths outside allowed_paths: " + ", ".join(bad)
+                "step plan changed paths outside allowed_paths: "
+                + ", ".join(bad)
             )
         repo.diff_check(worktree)
 
-        tests_ok, test_log = _run_tests(worktree, task, cfg)
+        tests_ok, test_log = _run_tests(
+            worktree,
+            task,
+            cfg,
+        )
         if not tests_ok:
-            raise RuntimeError("validation failed\n" + test_log[-16000:])
+            raise RuntimeError(
+                "validation failed\n"
+                + test_log[-16000:]
+            )
 
-        evaluation_report = run_evaluators(worktree, task.evaluators)
+        evaluation_report = run_evaluators(
+            worktree,
+            task.evaluators,
+        )
         if evaluation_report.verdict == "FAIL":
             failed = [
                 item.id
                 for item in evaluation_report.results
-                if item.severity == "error" and item.status in {"FAIL", "UNKNOWN"}
+                if item.severity == "error"
+                and item.status in {"FAIL", "UNKNOWN"}
             ]
             raise RuntimeError(
                 "evaluation failed: "
-                + (", ".join(failed) if failed else "required evaluator failed")
+                + (
+                    ", ".join(failed)
+                    if failed
+                    else "required evaluator failed"
+                )
             )
 
         result_status = (
@@ -415,18 +911,11 @@ def execute_plan_task(
             if evaluation_report.verdict == "WARN"
             else "completed"
         )
-        rows = state.list_steps(repo_cfg.id, task.id)
-        step_payload = [
-            {
-                "step_id": row.step_id,
-                "status": row.status,
-                "attempts": row.attempts,
-                "unit_name": row.unit_name,
-                "exit_code": row.exit_code,
-                "last_error": row.last_error,
-            }
-            for row in rows
-        ]
+        steps = _step_payload(
+            state,
+            repo_cfg.id,
+            task.id,
+        )
         result_payload = {
             "schema": 3,
             "task_id": task.id,
@@ -440,33 +929,68 @@ def execute_plan_task(
             "branch": branch,
             "base_branch": base_branch,
             "changed_paths": changed,
-            "steps": step_payload,
+            "steps": steps,
             "tests": list(task.test_commands),
             "evaluation": evaluation_report.to_dict(),
         }
-        repo.write_result(worktree, task.id, result_payload)
-        _write_summary(
-            worktree,
+        summary = _summary_text(
             task,
             repo_cfg.id,
             result_status,
             evaluation_report,
-            step_payload,
+            steps,
+        )
+        _stage_publication(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            task=task,
+            state=state,
+            outbox=outbox,
+            final_status=result_status,
+            payload=result_payload,
+            summary=summary,
+            commit_message=task.commit_message,
+            preserve_worktree_changes=True,
+        )
+        return _publish_staged(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            repo=repo,
+            task=task,
+            state=state,
+            outbox=outbox,
+            worktree=worktree,
+            branch=branch,
         )
 
-        final_changed = repo.changed_paths(worktree)
-        bad = repo.validate_paths(final_changed, task.allowed_paths)
-        if bad:
-            raise RuntimeError(
-                "pre-commit scope validation failed: " + ", ".join(bad)
-            )
-        commit = repo.commit_and_push(worktree, branch, task.commit_message)
-        state.mark_completed(repo_cfg.id, task.id, branch)
-        return WorkResult(completed=True, branch=branch, commit=commit)
-
     except Exception as exc:
-        # Deterministic step plans do not blindly retry whole tasks. A failed
-        # verifier/preflight needs GPT to inspect evidence and issue a new task.
         error = f"{type(exc).__name__}: {exc}"
-        state.mark_needs_gpt(repo_cfg.id, task.id, error)
-        return WorkResult(completed=False, error=error, branch=branch)
+        changed = repo.changed_paths(worktree)
+        bad = repo.validate_paths(
+            changed,
+            task.allowed_paths,
+        )
+        _terminal_failure(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            task=task,
+            state=state,
+            outbox=outbox,
+            attempt=attempt,
+            branch=branch,
+            base_branch=base_branch,
+            error=error,
+            changed_paths=changed,
+            preserve_worktree_changes=not bool(bad),
+            out_of_scope_paths=bad,
+        )
+        return _publish_staged(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            repo=repo,
+            task=task,
+            state=state,
+            outbox=outbox,
+            worktree=worktree,
+            branch=branch,
+        )
