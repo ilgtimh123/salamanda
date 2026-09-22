@@ -29,9 +29,11 @@ class StepSpec:
     cwd: str
     depends_on: tuple[str, ...]
     resource_group: str
+    profile: str
     timeout_minutes: int | None
     idempotent: bool
     max_attempts: int
+    retry_delay_seconds: int
 
 
 @dataclass(frozen=True)
@@ -188,6 +190,10 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
         if not RESOURCE_GROUP_RE.match(resource_group):
             raise ValueError(f"{path}: invalid resource_group {resource_group!r}")
 
+        profile = str(item.get("profile", "default")).strip()
+        if not RESOURCE_GROUP_RE.match(profile):
+            raise ValueError(f"{path}: invalid profile {profile!r}")
+
         timeout = item.get("timeout_minutes")
         timeout = int(timeout) if timeout is not None else None
         if timeout is not None and timeout <= 0:
@@ -197,6 +203,12 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
         if max_attempts < 1 or max_attempts > 20:
             raise ValueError(f"{path}: step {step_id!r} max_attempts must be 1..20")
 
+        retry_delay_seconds = int(item.get("retry_delay_seconds", 0))
+        if retry_delay_seconds < 0 or retry_delay_seconds > 86400:
+            raise ValueError(
+                f"{path}: step {step_id!r} retry_delay_seconds must be 0..86400"
+            )
+
         items.append(
             StepSpec(
                 id=step_id,
@@ -204,9 +216,11 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
                 cwd=cwd,
                 depends_on=depends_on,
                 resource_group=resource_group,
+                profile=profile,
                 timeout_minutes=timeout,
                 idempotent=bool(item.get("idempotent", False)),
                 max_attempts=max_attempts,
+                retry_delay_seconds=retry_delay_seconds,
             )
         )
 
