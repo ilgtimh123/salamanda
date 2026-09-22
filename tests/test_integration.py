@@ -111,6 +111,97 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(payload["status"], "completed")
             self.assertEqual(payload["evaluation"]["verdict"], "PASS")
 
+    def test_task_executes_from_discovery_commit_even_if_main_advances(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            code = (
+                "from pathlib import Path; "
+                "p=Path('src/result.txt'); p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_text(Path('value.txt').read_text())"
+            )
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "copy-value"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(code)}]
+                idempotent = true
+                max_attempts = 1
+
+                [[evaluators]]
+                id = "result-exists"
+                type = "file_exists"
+                severity = "error"
+                path = "src/result.txt"
+                +++
+                Execute against the commit where this task was discovered.
+                """
+            )
+            remote = seed_remote(root, task)
+            seed = root / "seed"
+            (seed / "value.txt").write_text("A\n", encoding="utf-8")
+            git("add", "value.txt", cwd=seed)
+            git("commit", "-m", "value A", cwd=seed)
+            git("push", "origin", "main", cwd=seed)
+            source_sha = git("rev-parse", "HEAD", cwd=seed).strip()
+
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 1
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    branch = "main"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            controller = Controller(load_config(config))
+            controller.scan_all()
+            self.assertEqual(
+                controller.state.get_task("demo", "TEST-001").source_sha,
+                source_sha,
+            )
+
+            (seed / "value.txt").write_text("B\n", encoding="utf-8")
+            git("add", "value.txt", cwd=seed)
+            git("commit", "-m", "value B", cwd=seed)
+            git("push", "origin", "main", cwd=seed)
+
+            controller.run_once()
+
+            verify = root / "verify-pinned"
+            git("clone", "--branch", "agent/TEST-001", str(remote), str(verify))
+            self.assertEqual(
+                (verify / "src" / "result.txt").read_text(encoding="utf-8"),
+                "A\n",
+            )
+            self.assertEqual(
+                (verify / "value.txt").read_text(encoding="utf-8"),
+                "A\n",
+            )
+            payload = json.loads(
+                (verify / ".agent" / "results" / "TEST-001.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(payload["source_sha"], source_sha)
+
     def test_step_plan_runs_without_agent_and_pushes_schema3_result(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
