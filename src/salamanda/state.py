@@ -258,6 +258,60 @@ class StateDB:
             ).fetchall()
             return [TaskRow(**dict(r)) for r in rows]
 
+    def claim_task(
+        self,
+        repo_id: str,
+        task_id: str,
+        max_attempts: int,
+    ) -> int | None:
+        """Atomically claim pending/retry work before it enters the thread pool."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                """
+                SELECT status,attempts
+                FROM task_state
+                WHERE repo_id=? AND task_id=?
+                """,
+                (repo_id, task_id),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["status"] not in {"pending", "retry"}:
+                return None
+            attempts = int(row["attempts"])
+            if attempts >= max_attempts:
+                return None
+            next_attempt = attempts + 1
+            cur = self._conn.execute(
+                """
+                UPDATE task_state
+                SET status='running',attempts=?,updated_at=?
+                WHERE repo_id=? AND task_id=? AND status=?
+                """,
+                (
+                    next_attempt,
+                    time.time(),
+                    repo_id,
+                    task_id,
+                    row["status"],
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            return next_attempt
+
+    def has_running_step(self, repo_id: str, task_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM step_state
+                WHERE repo_id=? AND task_id=? AND status='running'
+                LIMIT 1
+                """,
+                (repo_id, task_id),
+            ).fetchone()
+            return row is not None
+
     def mark_running(self, repo_id: str, task_id: str) -> int:
         with self._lock, self._conn:
             row = self.get_task(repo_id, task_id)
