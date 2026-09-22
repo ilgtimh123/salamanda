@@ -69,6 +69,40 @@ class StateTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_deferred_running_plan_is_hidden_until_retry_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered(
+                    "r", "TASK-DEFER", "aaa", "agent/TASK-DEFER"
+                )
+                db.sync_steps("r", "TASK-DEFER", ("retry",))
+                self.assertEqual(db.claim_task("r", "TASK-DEFER", 3), 1)
+                db.mark_step_running("r", "TASK-DEFER", "retry")
+                db.mark_step_pending("r", "TASK-DEFER", "first failure")
+                db.defer_running_plan(
+                    "r",
+                    "TASK-DEFER",
+                    3600,
+                    "retry later",
+                )
+                row = db.get_task("r", "TASK-DEFER")
+                self.assertEqual(row.status, "running")
+                self.assertGreater(row.next_retry_at, 0)
+                self.assertEqual(db.list_recoverable_plans(), [])
+                db.defer_running_plan(
+                    "r",
+                    "TASK-DEFER",
+                    0,
+                    "retry now",
+                )
+                self.assertEqual(
+                    [row.task_id for row in db.list_recoverable_plans()],
+                    ["TASK-DEFER"],
+                )
+            finally:
+                db.close()
+
     def test_publish_pending_is_recoverable_without_reclaiming_task(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.db")
