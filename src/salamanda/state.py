@@ -148,18 +148,26 @@ class StateDB:
                     """,
                     (repo_id, task_id, spec_hash, branch, now),
                 )
-            elif row["spec_hash"] != spec_hash and row["status"] != "running":
-                self._conn.execute(
-                    "DELETE FROM step_state WHERE repo_id=? AND task_id=?",
-                    (repo_id, task_id),
-                )
+            elif row["spec_hash"] != spec_hash:
                 self._conn.execute(
                     """
-                    UPDATE task_state SET spec_hash=?,status='pending',attempts=0,next_retry_at=0,
-                        branch=?,last_error=NULL,updated_at=?
+                    UPDATE task_state
+                    SET status='spec_conflict',
+                        last_error=?,
+                        next_retry_at=0,
+                        updated_at=?
                     WHERE repo_id=? AND task_id=?
                     """,
-                    (spec_hash, branch, now, repo_id, task_id),
+                    (
+                        (
+                            "immutable task identity violation: task ID was "
+                            f"already registered with hash {row['spec_hash']}; "
+                            f"new hash is {spec_hash}. Create a new task ID."
+                        ),
+                        now,
+                        repo_id,
+                        task_id,
+                    ),
                 )
             return self.get_task(repo_id, task_id)
 
