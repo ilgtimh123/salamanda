@@ -65,7 +65,7 @@ class GitRepo:
         run(["git", "clean", "-fd", "--exclude=.agent/local/"], cwd=self.root)
         return run(["git", "rev-parse", f"origin/{self.branch}"], cwd=self.root).strip()
 
-    def prepare_task_worktree(self, task_id: str, result_branch: str, base_branch: str, run_root: Path) -> Path:
+    def prepare_task_worktree(self, task_id: str, result_branch: str, base_ref: str, run_root: Path) -> Path:
         self.ensure_clone()
         run_root.mkdir(parents=True, exist_ok=True)
         worktree = run_root / task_id
@@ -90,7 +90,15 @@ class GitRepo:
         elif remote_exists:
             run(["git", "worktree", "add", "-b", result_branch, str(worktree), f"origin/{result_branch}"], cwd=self.root)
         else:
-            run(["git", "worktree", "add", "-b", result_branch, str(worktree), f"origin/{base_branch}"], cwd=self.root)
+            is_sha = (
+                len(base_ref) == 40
+                and all(ch in "0123456789abcdefABCDEF" for ch in base_ref)
+            )
+            start_ref = base_ref if is_sha else f"origin/{base_ref}"
+            run(
+                ["git", "worktree", "add", "-b", result_branch, str(worktree), start_ref],
+                cwd=self.root,
+            )
         self._ensure_identity(worktree)
         return worktree
 
