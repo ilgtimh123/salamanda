@@ -333,6 +333,68 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(payload["out_of_scope_paths"], ["forbidden.txt"])
 
 
+    def test_retry_delay_defers_second_attempt_without_blocking_run_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "retry-later"
+                argv = [{json.dumps(sys.executable)}, "-c", "raise SystemExit(7)"]
+                idempotent = true
+                max_attempts = 2
+                retry_delay_seconds = 3600
+                +++
+                Defer the retry rather than sleeping in the worker.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 2
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            Controller(load_config(config)).run_once()
+
+            from salamanda.state import StateDB
+
+            state = StateDB(workspace / "state.sqlite3")
+            try:
+                task_row = state.get_task("demo", "TEST-001")
+                step_row = state.get_step(
+                    "demo", "TEST-001", "retry-later"
+                )
+                self.assertEqual(task_row.status, "running")
+                self.assertGreater(task_row.next_retry_at, 0)
+                self.assertEqual(task_row.attempts, 1)
+                self.assertEqual(step_row.status, "pending")
+                self.assertEqual(step_row.attempts, 1)
+                self.assertEqual(state.list_recoverable_plans(), [])
+            finally:
+                state.close()
+
     def test_exit_code_branch_runs_only_matching_path(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
