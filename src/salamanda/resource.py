@@ -48,6 +48,17 @@ class ResourceManager:
                         self._owners.pop(group, None)
                 self._condition.notify_all()
 
+    def release(self, group: str, owner: str) -> None:
+        """Release a recovered reservation when its execution handle is abandoned."""
+        with self._condition:
+            owners = self._owners.get(group)
+            if owners is None:
+                return
+            owners.discard(owner)
+            if not owners:
+                self._owners.pop(group, None)
+            self._condition.notify_all()
+
     def snapshot(self) -> dict[str, int]:
         with self._condition:
             return {
