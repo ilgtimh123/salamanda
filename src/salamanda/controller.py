@@ -85,7 +85,7 @@ class Controller:
         self._load_recovery_specs()
 
     def _load_recovery_specs(self) -> None:
-        for row in self.state.list_running_plans():
+        for row in self.state.list_recoverable_plans():
             try:
                 task = self.task_store.load(
                     row.repo_id,
@@ -210,13 +210,21 @@ class Controller:
                     )
                     task = self._task_specs.get(key)
                     error = f"worker crashed unexpectedly: {type(exc).__name__}: {exc}"
-                    if task and task.steps and self.state.has_running_step(*key):
-                        # Keep the plan running; a re-attachable backend can
-                        # reconcile the live step on the next dispatch pass.
+                    current = self.state.get_task(key[0], key[1])
+                    if (
+                        task
+                        and task.steps
+                        and (
+                            self.state.has_running_step(*key)
+                            or current.status == "publish_pending"
+                        )
+                    ):
+                        # Preserve recoverable execution/publication state.
                         log.warning(
-                            "preserving running plan for reconciliation repo=%s task=%s",
+                            "preserving recoverable plan repo=%s task=%s status=%s",
                             key[0],
                             key[1],
+                            current.status,
                         )
                     else:
                         self.state.mark_needs_gpt(key[0], key[1], error)
@@ -226,7 +234,7 @@ class Controller:
             capacity = self.cfg.controller.max_parallel_tasks - len(self.active)
             if capacity <= 0:
                 return
-            running_rows = self.state.list_running_plans()
+            running_rows = self.state.list_recoverable_plans()
             rows = list(running_rows)
             seen = {(row.repo_id, row.task_id) for row in rows}
             for ready in self.state.list_ready(self.cfg.controller.max_attempts):
@@ -246,7 +254,7 @@ class Controller:
                 if not task or not rr:
                     continue
 
-                if row.status == "running":
+                if row.status in {"running", "publish_pending"}:
                     attempt = max(1, row.attempts)
                 else:
                     claimed = self.state.claim_task(
