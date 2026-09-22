@@ -338,6 +338,7 @@ def _terminal_failure(
         "failed_at": _utcnow(),
         "branch": branch,
         "base_branch": base_branch,
+        "source_sha": task_row.source_sha,
         "error": error[-16000:],
         "changed_paths": changed_paths,
         "out_of_scope_paths": out_of_scope_paths or [],
@@ -379,6 +380,11 @@ def execute_plan_task(
     task_row = state.get_task(repo_cfg.id, task.id)
     attempt = max(1, task_row.attempts, attempts_before)
     base_branch = task.base_branch or repo_cfg.branch
+    base_ref = (
+        task_row.source_sha
+        if task.base_branch is None and task_row.source_sha
+        else base_branch
+    )
     run_root = cfg.controller.workspace_root / "runs" / repo_cfg.id
     branch = task.result_branch
     outbox = ResultOutbox(cfg.controller.workspace_root / "outbox")
@@ -388,7 +394,7 @@ def execute_plan_task(
         worktree = repo.prepare_task_worktree(
             task.id,
             branch,
-            base_branch,
+            base_ref,
             run_root,
         )
     except Exception as exc:
@@ -1074,6 +1080,7 @@ def execute_plan_task(
             "completed_at": _utcnow(),
             "branch": branch,
             "base_branch": base_branch,
+        "source_sha": task_row.source_sha,
             "changed_paths": changed,
             "steps": steps,
             "tests": list(task.test_commands),
