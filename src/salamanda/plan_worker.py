@@ -421,7 +421,7 @@ def execute_plan_task(
                 )
 
             row = state.get_step(repo_cfg.id, task.id, step.id)
-            if row.status == "succeeded":
+            if row.status in {"succeeded", "skipped"}:
                 if row.unit_name:
                     executor.cleanup(row.unit_name)
                 continue
@@ -460,7 +460,7 @@ def execute_plan_task(
 
             for dep in step.depends_on:
                 dep_row = state.get_step(repo_cfg.id, task.id, dep)
-                if dep_row.status != "succeeded":
+                if dep_row.status not in {"succeeded", "skipped"}:
                     error = (
                         f"step {step.id} blocked because dependency "
                         f"{dep} is {dep_row.status}"
@@ -488,6 +488,25 @@ def execute_plan_task(
                         worktree=worktree,
                         branch=branch,
                     )
+
+            if step.when_step is not None:
+                source = state.get_step(
+                    repo_cfg.id,
+                    task.id,
+                    step.when_step,
+                )
+                if source.exit_code not in step.when_exit_codes:
+                    state.mark_step_skipped(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        (
+                            f"condition not met: {step.when_step} "
+                            f"exit_code={source.exit_code!r} not in "
+                            f"{list(step.when_exit_codes)}"
+                        ),
+                    )
+                    continue
 
             while True:
                 row = state.get_step(repo_cfg.id, task.id, step.id)
