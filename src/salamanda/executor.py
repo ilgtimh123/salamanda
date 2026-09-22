@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+import json
 import os
 import signal
 import subprocess
+import sys
 import time
 
+from .config import ExecutionConfig, RuntimeProfile
 from .task import StepSpec
+
+
+class ExecutionLost(RuntimeError):
+    """The persisted execution handle no longer exists."""
 
 
 @dataclass(frozen=True)
@@ -18,30 +26,71 @@ class ExecutionResult:
     finished_at: float
     log_path: Path
     output_tail: str
+    unit_name: str | None = None
+    result: str | None = None
+
+
+def _safe_cwd(worktree: Path, relative: str) -> Path:
+    root = worktree.resolve()
+    path = (worktree / relative).resolve()
+    if path != root and root not in path.parents:
+        raise ValueError(f"step cwd escapes worktree: {relative!r}")
+    if not path.is_dir():
+        raise FileNotFoundError(f"step cwd does not exist: {relative!r}")
+    return path
+
+
+def _read_env_file(path: Path | None) -> dict[str, str]:
+    if path is None:
+        return {}
+    if not path.is_file():
+        raise FileNotFoundError(f"runtime profile env_file not found: {path}")
+    result: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            raise ValueError(f"invalid env_file line in {path}: {raw!r}")
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or "\x00" in key or "\x00" in value:
+            raise ValueError(f"invalid env_file entry in {path}")
+        result[key] = value
+    return result
+
+
+def build_environment(
+    profile: RuntimeProfile,
+    env_extra: dict[str, str],
+    base: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    if profile.path_prepend:
+        current = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env["PATH"] = os.pathsep.join((*profile.path_prepend, current))
+    env.update(dict(profile.environment))
+    env.update(_read_env_file(profile.env_file))
+    env.update(env_extra)
+    return env
 
 
 class DirectExecutor:
-    """Deterministic argv executor.
+    """Development/test backend. It cannot re-attach after controller death."""
 
-    This backend is portable and useful for tests/development. It does not
-    provide crash re-attachment; production Linux deployments should use the
-    systemd-user backend once configured.
-    """
+    supports_reattach = False
 
     def __init__(self, max_output_bytes: int = 200_000):
         self.max_output_bytes = max_output_bytes
 
-    @staticmethod
-    def _cwd(worktree: Path, relative: str) -> Path:
-        root = worktree.resolve()
-        path = (worktree / relative).resolve()
-        if path != root and root not in path.parents:
-            raise ValueError(f"step cwd escapes worktree: {relative!r}")
-        if not path.is_dir():
-            raise FileNotFoundError(f"step cwd does not exist: {relative!r}")
-        return path
+    def make_unit_name(
+        self, repo_id: str, task_id: str, step_id: str, attempt: int
+    ) -> None:
+        return None
 
-    def run(
+    def run_or_resume(
         self,
         *,
         worktree: Path,
@@ -49,11 +98,15 @@ class DirectExecutor:
         timeout_seconds: int,
         log_path: Path,
         env_extra: dict[str, str],
+        profile: RuntimeProfile,
+        unit_name: str | None,
+        resume: bool,
     ) -> ExecutionResult:
-        cwd = self._cwd(worktree, step.cwd)
+        if resume:
+            raise ExecutionLost("direct executor cannot re-attach to a prior process")
+        cwd = _safe_cwd(worktree, step.cwd)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env.update(env_extra)
+        env = build_environment(profile, env_extra)
 
         started = time.time()
         timed_out = False
@@ -94,4 +147,202 @@ class DirectExecutor:
             finished_at=finished,
             log_path=log_path,
             output_tail=tail,
+            unit_name=None,
+            result="timeout" if timed_out else ("success" if returncode == 0 else "exit-code"),
         )
+
+
+class SystemdUserExecutor:
+    """Production Linux backend using sibling transient user services.
+
+    Each step is executed through a fixed Python wrapper. Task argv is stored in
+    a local JSON spec, avoiding shell parsing and systemd argument expansion.
+    """
+
+    supports_reattach = True
+
+    def __init__(self, config: ExecutionConfig):
+        self.config = config
+
+    @staticmethod
+    def make_unit_name(
+        repo_id: str, task_id: str, step_id: str, attempt: int
+    ) -> str:
+        raw = f"{repo_id}-{task_id}-{step_id}-a{attempt}"
+        digest = sha256(raw.encode("utf-8")).hexdigest()[:12]
+        safe = "".join(ch if ch.isalnum() else "-" for ch in raw).strip("-")
+        safe = safe[:150]
+        return f"salamanda-{safe}-{digest}.service"
+
+    @staticmethod
+    def _run(args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            args,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+        )
+
+    def _show(self, unit_name: str) -> dict[str, str]:
+        proc = self._run(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                unit_name,
+                "--no-pager",
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--property=SubState",
+                "--property=Result",
+                "--property=ExecMainStatus",
+                "--property=MainPID",
+                "--property=ExecMainStartTimestampMonotonic",
+                "--property=ExecMainExitTimestampMonotonic",
+            ]
+        )
+        values: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                values[key] = value
+        if values.get("LoadState") in {None, "not-found"}:
+            raise ExecutionLost(f"systemd user unit not found: {unit_name}")
+        return values
+
+    def _journal_tail(self, unit_name: str) -> str:
+        proc = self._run(
+            [
+                "journalctl",
+                "--user",
+                "-u",
+                unit_name,
+                "--no-pager",
+                "--output=cat",
+                "-n",
+                "2000",
+            ],
+            timeout=30,
+        )
+        data = proc.stdout.encode("utf-8", errors="replace")
+        return data[-self.config.max_log_tail_bytes :].decode(
+            "utf-8", errors="replace"
+        )
+
+    @staticmethod
+    def _is_finished(status: dict[str, str]) -> bool:
+        active = status.get("ActiveState", "")
+        sub = status.get("SubState", "")
+        main_pid = status.get("MainPID", "")
+        if active in {"failed", "inactive"}:
+            return True
+        return active == "active" and sub == "exited" and main_pid in {"", "0"}
+
+    def _cleanup(self, unit_name: str) -> None:
+        self._run(["systemctl", "--user", "stop", unit_name], timeout=30)
+        self._run(["systemctl", "--user", "reset-failed", unit_name], timeout=30)
+
+    def run_or_resume(
+        self,
+        *,
+        worktree: Path,
+        step: StepSpec,
+        timeout_seconds: int,
+        log_path: Path,
+        env_extra: dict[str, str],
+        profile: RuntimeProfile,
+        unit_name: str | None,
+        resume: bool,
+    ) -> ExecutionResult:
+        if not unit_name:
+            raise ValueError("systemd-user backend requires a unit name")
+        _safe_cwd(worktree, step.cwd)
+        attempt_dir = log_path.parent
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        spec_path = attempt_dir / "execution.json"
+
+        if not resume:
+            payload = {
+                "worktree": str(worktree.resolve()),
+                "cwd": step.cwd,
+                "argv": list(step.argv),
+                "env_extra": env_extra,
+                "profile": {
+                    "path_prepend": list(profile.path_prepend),
+                    "environment": dict(profile.environment),
+                    "env_file": str(profile.env_file) if profile.env_file else None,
+                },
+            }
+            spec_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            proc = self._run(
+                [
+                    "systemd-run",
+                    "--user",
+                    "--quiet",
+                    f"--unit={unit_name}",
+                    "--service-type=exec",
+                    "--remain-after-exit",
+                    f"--property=RuntimeMaxSec={timeout_seconds}s",
+                    "--property=TimeoutStopSec=15s",
+                    "--property=KillMode=control-group",
+                    "--description=Salamanda deterministic task step",
+                    "--",
+                    sys.executable,
+                    "-m",
+                    "salamanda.step_runner",
+                    str(spec_path),
+                ],
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"systemd-run failed for {unit_name}: {proc.stdout[-8000:]}"
+                )
+            started_at = time.time()
+        else:
+            status = self._show(unit_name)
+            started_at = time.time()
+            start_mono = status.get("ExecMainStartTimestampMonotonic")
+            if start_mono and start_mono.isdigit():
+                # Monotonic timestamps cannot be converted safely to wall time
+                # after reboot; the persisted SQLite started_at remains canonical.
+                pass
+
+        while True:
+            status = self._show(unit_name)
+            if self._is_finished(status):
+                break
+            time.sleep(self.config.poll_seconds)
+
+        finished_at = time.time()
+        result_name = status.get("Result") or "unknown"
+        try:
+            returncode = int(status.get("ExecMainStatus") or "1")
+        except ValueError:
+            returncode = 1
+        timed_out = result_name == "timeout"
+        output = self._journal_tail(unit_name)
+        log_path.write_text(output, encoding="utf-8")
+        execution = ExecutionResult(
+            returncode=returncode,
+            timed_out=timed_out,
+            started_at=started_at,
+            finished_at=finished_at,
+            log_path=log_path,
+            output_tail=output,
+            unit_name=unit_name,
+            result=result_name,
+        )
+        self._cleanup(unit_name)
+        return execution
+
+
+def build_executor(config: ExecutionConfig):
+    if config.backend == "systemd-user":
+        return SystemdUserExecutor(config)
+    return DirectExecutor(max_output_bytes=config.max_log_tail_bytes)
