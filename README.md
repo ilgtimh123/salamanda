@@ -177,6 +177,12 @@ network = 3
 
 A recovered running step reserves its old resource slot. If its execution handle is lost and a retry is permitted, Salamanda releases the abandoned reservation before starting the next attempt.
 
+## Source commit pinning
+
+When a task uses the repository's normal configured branch, Salamanda records the exact Git commit SHA where the task was first discovered and creates the result worktree from that SHA. Queue delays therefore do not silently move a task from commit A to a later commit B.
+
+An explicitly configured `base_branch` is treated as an intentional override and keeps branch-based behavior.
+
 ## Task identity
 
 A task ID is immutable.
