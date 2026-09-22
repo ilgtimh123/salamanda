@@ -17,6 +17,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Host execution capabilities
+        run: |
+          systemd --version | head -n 1 || true
+          loginctl show-user "$USER" -p Linger || true
+          systemctl --user is-system-running || true
+
       - name: Compile
         run: python3 -m compileall -q src tests
 
