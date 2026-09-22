@@ -156,10 +156,22 @@ class Controller:
                             key[1],
                             result.error,
                         )
-                except Exception:
+                except Exception as exc:
                     log.exception(
                         "worker crashed repo=%s task=%s", key[0], key[1]
                     )
+                    task = self._task_specs.get(key)
+                    error = f"worker crashed unexpectedly: {type(exc).__name__}: {exc}"
+                    if task and task.steps and self.state.has_running_step(*key):
+                        # Keep the plan running; a re-attachable backend can
+                        # reconcile the live step on the next dispatch pass.
+                        log.warning(
+                            "preserving running plan for reconciliation repo=%s task=%s",
+                            key[0],
+                            key[1],
+                        )
+                    else:
+                        self.state.mark_needs_gpt(key[0], key[1], error)
 
     def _dispatch(self) -> None:
         with self._lock:
@@ -185,27 +197,52 @@ class Controller:
                 if not task or not rr:
                     continue
 
-                if task.steps:
-                    fut = self.pool.submit(
-                        execute_plan_task,
-                        self.cfg,
-                        rr.cfg,
-                        rr.git,
-                        task,
-                        self.state,
-                        row.attempts,
-                        self.resources,
-                    )
+                if row.status == "running":
+                    attempt = max(1, row.attempts)
                 else:
-                    fut = self.pool.submit(
-                        execute_task,
-                        self.cfg,
-                        rr.cfg,
-                        rr.git,
-                        task,
-                        self.state,
-                        row.attempts,
+                    claimed = self.state.claim_task(
+                        row.repo_id,
+                        row.task_id,
+                        self.cfg.controller.max_attempts,
                     )
+                    if claimed is None:
+                        continue
+                    attempt = claimed
+
+                try:
+                    if task.steps:
+                        fut = self.pool.submit(
+                            execute_plan_task,
+                            self.cfg,
+                            rr.cfg,
+                            rr.git,
+                            task,
+                            self.state,
+                            attempt,
+                            self.resources,
+                        )
+                    else:
+                        fut = self.pool.submit(
+                            execute_task,
+                            self.cfg,
+                            rr.cfg,
+                            rr.git,
+                            task,
+                            self.state,
+                            attempt,
+                        )
+                except Exception as exc:
+                    self.state.mark_needs_gpt(
+                        row.repo_id,
+                        row.task_id,
+                        f"worker submission failed: {type(exc).__name__}: {exc}",
+                    )
+                    log.exception(
+                        "worker submission failed repo=%s task=%s",
+                        row.repo_id,
+                        row.task_id,
+                    )
+                    continue
                 self.active[key] = fut
                 self.active_repos.add(row.repo_id)
                 capacity -= 1
