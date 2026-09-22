@@ -27,6 +27,20 @@ class ResourceManager:
             self._owners.setdefault(group, set()).add(owner)
             self._condition.notify_all()
 
+    def try_acquire(self, group: str, owner: str) -> bool:
+        """Reserve a slot without blocking a controller worker thread."""
+        limit = self.config.limit_for(group)
+        with self._condition:
+            owners = self._owners.setdefault(group, set())
+            if owner in owners:
+                return True
+            if len(owners) >= limit:
+                if not owners:
+                    self._owners.pop(group, None)
+                return False
+            owners.add(owner)
+            return True
+
     @contextmanager
     def acquire(self, group: str, owner: str):
         limit = self.config.limit_for(group)
