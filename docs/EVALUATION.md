@@ -1,6 +1,6 @@
 # Deterministic evaluation engine
 
-Salamanda v0.2 treats execution and evaluation as two separate stages.
+Salamanda treats execution and evaluation as two separate stages.
 
 A process exiting successfully is **not** enough to mark a task successful. ChatGPT defines the evidence that must exist, Salamanda executes the task, then deterministic evaluators verify that evidence before the result branch is published as completed.
 
@@ -10,7 +10,7 @@ The design borrows architectural ideas, not source code, from:
 - Harbor / Terminal-Bench: task execution separated from an independent verifier.
 - Phoenix: structured evaluation records that are easy for a higher-level reasoning system to inspect.
 
-The v0.2 implementation uses only the Python standard library.
+The evaluator implementation uses only the Python standard library.
 
 ## Task example
 
@@ -102,6 +102,7 @@ Optional fields:
 
 - `key`: dotted path such as `status`, `metrics.processed`, or `$.metrics.processed`; defaults to `$`.
 - `op`: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, or `contains`; defaults to `eq`.
+- `publish_actual`: defaults to `false`. Numeric, boolean and null actual values remain visible; arbitrary strings/lists/objects are redacted from Git-published evidence unless this is explicitly set to `true`.
 
 ### `regex`
 
@@ -154,19 +155,21 @@ Successful and warning-complete attempts write:
 .agent/results/<TASK-ID>.summary.md
 ```
 
-JSON result schema 2 includes:
+Step-mode results use schema 3 and include:
 
 - immutable task hash;
 - task/repository identity;
-- execution status;
+- execution backend and status;
 - changed paths;
+- per-step status/attempt/exit code;
 - validation commands;
-- full evaluator verdict and per-check evidence;
-- a bounded tail of worker output.
+- evaluator verdict and per-check evidence.
+
+Raw worker stdout stays local by default and is referenced through local artifacts rather than copied into GitHub results.
 
 The Markdown summary is deliberately compact so ChatGPT can inspect the important evidence without loading raw logs first.
 
-A `WARN` verdict produces `completed_with_warnings`. A `FAIL` verdict is treated as a failed attempt and follows the existing retry/backoff policy.
+A `WARN` verdict produces `completed_with_warnings`. A required `FAIL` or `UNKNOWN` causes the step-mode task to publish `needs_gpt`; Salamanda does not blindly rerun the whole plan.
 
 ## Security
 
@@ -177,6 +180,8 @@ Evaluator paths:
 - cannot resolve outside the task worktree, including through symlinks.
 
 Evaluators do not execute arbitrary shell commands. Task validation commands remain controlled by Salamanda's existing command-prefix allowlist.
+
+`json_value` redacts arbitrary actual values by default because evaluator evidence is published to GitHub. Use `publish_actual = true` only when GPT intentionally needs that exact value and the field is safe to publish.
 
 ## Next evaluation layers
 
