@@ -10,17 +10,59 @@ Tasks are Markdown files with TOML front matter. Put them in `.agent/tasks/*.md`
 
 ## Strongly recommended fields
 
-- `timeout_minutes`: hard timeout for the agent process.
+- `timeout_minutes`: hard timeout for the worker process.
 - `base_branch`: branch used to create the worktree.
 - `result_branch`: defaults to `agent/<id>`.
 - `test_commands`: validation commands. By default Salamanda accepts only configured test command prefixes and rejects shell metacharacters.
 - `commit_message`: final commit message.
+- `[[evaluators]]`: deterministic evidence checks that decide whether the requested result was actually produced.
 
-The Markdown body is the implementation prompt. Include objective, constraints, required outputs, and acceptance criteria.
+The Markdown body is the implementation/execution instruction. ChatGPT should include objective, exact constraints, required outputs, acceptance criteria, and any allowed contingency logic.
+
+## Evaluator tables
+
+Each evaluator requires:
+
+- `id`: unique within the task.
+- `type`: verifier type.
+- `severity`: optional, `error` by default; use `warning` for non-blocking quality signals.
+
+Example:
+
+```toml
+[[evaluators]]
+id = "report-complete"
+type = "json_value"
+severity = "error"
+path = "reports/result.json"
+key = "status"
+op = "eq"
+expected = "complete"
+
+[[evaluators]]
+id = "enough-rows"
+type = "csv_rows"
+severity = "warning"
+path = "reports/items.csv"
+min_rows = 1000
+```
+
+See [EVALUATION.md](EVALUATION.md) for supported verifier types and exact verdict semantics.
 
 ## Result contract
 
-The worker writes `.agent/results/<TASK-ID>.json` on the result branch. A successful manifest contains task/repo IDs, status, attempt number, timestamps, changed paths, validation commands, and a tail of agent output.
+The worker writes:
+
+```text
+.agent/results/<TASK-ID>.json
+.agent/results/<TASK-ID>.summary.md
+```
+
+Result schema 2 contains task/repo IDs, immutable task hash, status, attempt number, timestamps, changed paths, validation commands, evaluator verdict/evidence, and a bounded tail of worker output.
+
+Important rule: process exit code 0 is not sufficient evidence of completion when task evaluators are defined. Any error-severity evaluator returning `FAIL` **or `UNKNOWN` makes the attempt fail**.
+
+A warning-only issue may produce `completed_with_warnings`.
 
 Failed attempts are checkpointed when safe, retried with controller backoff, and expose the prior error to the next attempt.
 
