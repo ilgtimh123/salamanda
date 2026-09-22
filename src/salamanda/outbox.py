@@ -14,6 +14,7 @@ class Publication:
     summary: str
     commit_message: str
     preserve_worktree_changes: bool
+    publish_attempts: int = 0
 
 
 class ResultOutbox:
@@ -40,6 +41,7 @@ class ResultOutbox:
             "summary": publication.summary,
             "commit_message": publication.commit_message,
             "preserve_worktree_changes": publication.preserve_worktree_changes,
+            "publish_attempts": publication.publish_attempts,
         }
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_text(
@@ -60,7 +62,29 @@ class ResultOutbox:
             summary=str(raw["summary"]),
             commit_message=str(raw["commit_message"]),
             preserve_worktree_changes=bool(raw["preserve_worktree_changes"]),
+            publish_attempts=int(raw.get("publish_attempts", 0)),
         )
+
+    def record_publish_failure(
+        self,
+        repo_id: str,
+        task_id: str,
+    ) -> int:
+        publication = self.load(repo_id, task_id)
+        if publication is None:
+            raise FileNotFoundError(
+                f"outbox entry missing repo={repo_id} task={task_id}"
+            )
+        updated = Publication(
+            final_status=publication.final_status,
+            payload=publication.payload,
+            summary=publication.summary,
+            commit_message=publication.commit_message,
+            preserve_worktree_changes=publication.preserve_worktree_changes,
+            publish_attempts=publication.publish_attempts + 1,
+        )
+        self.stage(repo_id, task_id, updated)
+        return updated.publish_attempts
 
     def remove(self, repo_id: str, task_id: str) -> None:
         self._path(repo_id, task_id).unlink(missing_ok=True)
