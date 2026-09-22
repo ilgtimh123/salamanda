@@ -19,6 +19,20 @@ class TaskRow:
     last_error: str | None
 
 
+@dataclass(frozen=True)
+class StepRow:
+    repo_id: str
+    task_id: str
+    step_id: str
+    status: str
+    attempts: int
+    unit_name: str | None
+    exit_code: int | None
+    last_error: str | None
+    started_at: float | None
+    finished_at: float | None
+
+
 class StateDB:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +66,22 @@ class StateDB:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (repo_id, task_id)
                 );
+                CREATE TABLE IF NOT EXISTS step_state (
+                    repo_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    step_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    unit_name TEXT,
+                    exit_code INTEGER,
+                    last_error TEXT,
+                    started_at REAL,
+                    finished_at REAL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (repo_id, task_id, step_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_step_task
+                    ON step_state(repo_id, task_id, status);
                 """
             )
 
@@ -60,7 +90,11 @@ class StateDB:
             self._conn.close()
 
     def recover_running(self) -> int:
-        """Move tasks left in running state by a crashed/restarted controller back to retry."""
+        """Legacy recovery.
+
+        Step-mode recovery is refined by the execution backend. Until a
+        re-attachable backend claims a running step, the task is made retryable.
+        """
         with self._lock, self._conn:
             cur = self._conn.execute(
                 """
@@ -107,6 +141,10 @@ class StateDB:
                 )
             elif row["spec_hash"] != spec_hash and row["status"] != "running":
                 self._conn.execute(
+                    "DELETE FROM step_state WHERE repo_id=? AND task_id=?",
+                    (repo_id, task_id),
+                )
+                self._conn.execute(
                     """
                     UPDATE task_state SET spec_hash=?,status='pending',attempts=0,next_retry_at=0,
                         branch=?,last_error=NULL,updated_at=?
@@ -116,6 +154,24 @@ class StateDB:
                 )
             return self.get_task(repo_id, task_id)
 
+    def sync_steps(self, repo_id: str, task_id: str, step_ids: tuple[str, ...]) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            if not step_ids:
+                return
+            for step_id in step_ids:
+                self._conn.execute(
+                    """
+                    INSERT INTO step_state(
+                        repo_id,task_id,step_id,status,attempts,unit_name,exit_code,
+                        last_error,started_at,finished_at,updated_at
+                    )
+                    VALUES(?,?,?,'pending',0,NULL,NULL,NULL,NULL,NULL,?)
+                    ON CONFLICT(repo_id,task_id,step_id) DO NOTHING
+                    """,
+                    (repo_id, task_id, step_id, now),
+                )
+
     def get_task(self, repo_id: str, task_id: str) -> TaskRow:
         with self._lock:
             row = self._conn.execute(
@@ -124,6 +180,35 @@ class StateDB:
             if row is None:
                 raise KeyError((repo_id, task_id))
             return TaskRow(**{k: row[k] for k in TaskRow.__dataclass_fields__})
+
+    def get_step(self, repo_id: str, task_id: str, step_id: str) -> StepRow:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT repo_id,task_id,step_id,status,attempts,unit_name,exit_code,
+                       last_error,started_at,finished_at
+                FROM step_state
+                WHERE repo_id=? AND task_id=? AND step_id=?
+                """,
+                (repo_id, task_id, step_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError((repo_id, task_id, step_id))
+            return StepRow(**dict(row))
+
+    def list_steps(self, repo_id: str, task_id: str) -> list[StepRow]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT repo_id,task_id,step_id,status,attempts,unit_name,exit_code,
+                       last_error,started_at,finished_at
+                FROM step_state
+                WHERE repo_id=? AND task_id=?
+                ORDER BY rowid
+                """,
+                (repo_id, task_id),
+            ).fetchall()
+            return [StepRow(**dict(row)) for row in rows]
 
     def list_ready(self, max_attempts: int) -> list[TaskRow]:
         now = time.time()
@@ -167,8 +252,99 @@ class StateDB:
                 (status, error[-20000:], next_retry, time.time(), repo_id, task_id),
             )
 
+    def mark_needs_gpt(self, repo_id: str, task_id: str, error: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE task_state
+                SET status='needs_gpt',last_error=?,next_retry_at=0,updated_at=?
+                WHERE repo_id=? AND task_id=?
+                """,
+                (error[-20000:], time.time(), repo_id, task_id),
+            )
+
+    def mark_step_running(
+        self,
+        repo_id: str,
+        task_id: str,
+        step_id: str,
+        unit_name: str | None = None,
+    ) -> int:
+        with self._lock, self._conn:
+            row = self.get_step(repo_id, task_id, step_id)
+            attempts = row.attempts + 1
+            now = time.time()
+            self._conn.execute(
+                """
+                UPDATE step_state
+                SET status='running',attempts=?,unit_name=?,exit_code=NULL,last_error=NULL,
+                    started_at=?,finished_at=NULL,updated_at=?
+                WHERE repo_id=? AND task_id=? AND step_id=?
+                """,
+                (attempts, unit_name, now, now, repo_id, task_id, step_id),
+            )
+            return attempts
+
+    def mark_step_pending(
+        self,
+        repo_id: str,
+        task_id: str,
+        step_id: str,
+        error: str | None = None,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE step_state
+                SET status='pending',unit_name=NULL,exit_code=NULL,last_error=?,
+                    started_at=NULL,finished_at=NULL,updated_at=?
+                WHERE repo_id=? AND task_id=? AND step_id=?
+                """,
+                (error, time.time(), repo_id, task_id, step_id),
+            )
+
+    def mark_step_succeeded(
+        self,
+        repo_id: str,
+        task_id: str,
+        step_id: str,
+        exit_code: int = 0,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE step_state
+                SET status='succeeded',exit_code=?,last_error=NULL,finished_at=?,updated_at=?
+                WHERE repo_id=? AND task_id=? AND step_id=?
+                """,
+                (exit_code, now, now, repo_id, task_id, step_id),
+            )
+
+    def mark_step_failed(
+        self,
+        repo_id: str,
+        task_id: str,
+        step_id: str,
+        exit_code: int | None,
+        error: str,
+        *,
+        status: str = "failed",
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE step_state
+                SET status=?,exit_code=?,last_error=?,finished_at=?,updated_at=?
+                WHERE repo_id=? AND task_id=? AND step_id=?
+                """,
+                (status, exit_code, error[-20000:], now, now, repo_id, task_id, step_id),
+            )
+
     def snapshot(self) -> dict:
         with self._lock:
             repos = [dict(r) for r in self._conn.execute("SELECT * FROM repo_state ORDER BY repo_id")]
             tasks = [dict(r) for r in self._conn.execute("SELECT * FROM task_state ORDER BY updated_at DESC")]
-            return {"repos": repos, "tasks": tasks}
+            steps = [dict(r) for r in self._conn.execute("SELECT * FROM step_state ORDER BY updated_at DESC")]
+            return {"repos": repos, "tasks": tasks, "steps": steps}
