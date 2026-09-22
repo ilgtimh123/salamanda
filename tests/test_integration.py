@@ -202,6 +202,92 @@ class IntegrationTests(unittest.TestCase):
             )
             self.assertEqual(payload["source_sha"], source_sha)
 
+    def test_health_enabled_task_publishes_live_and_terminal_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            code = (
+                "from pathlib import Path; import json, time; "
+                "h=Path('.agent/local/health.json'); h.parent.mkdir(parents=True, exist_ok=True); "
+                "h.write_text(json.dumps({'processed': 1, 'total': 2, 'phase': 'scan'})); "
+                "time.sleep(0.7); "
+                "h.write_text(json.dumps({'processed': 2, 'total': 2, 'phase': 'done'})); "
+                "p=Path('src/result.txt'); p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_text('done\\n'); time.sleep(0.7)"
+            )
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "long-job"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(code)}]
+                idempotent = true
+                max_attempts = 1
+                health = {{ path = ".agent/local/health.json", stale_after_seconds = 10, startup_grace_seconds = 2, poll_seconds = 0.5, progress_key = "processed", total_key = "total", phase_key = "phase", progress_stale_after_seconds = 10, status_publish_seconds = 30 }}
+
+                [[evaluators]]
+                id = "result"
+                type = "file_exists"
+                path = "src/result.txt"
+                +++
+                Run a health-enabled deterministic step.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 1
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    branch = "main"
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            Controller(load_config(config)).run_once()
+
+            verify = root / "verify-health-result"
+            git("clone", "--branch", "agent/TEST-001", str(remote), str(verify))
+            payload = json.loads(
+                (verify / ".agent" / "results" / "TEST-001.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(payload["status"], "completed")
+            self.assertEqual(payload["status_branch"], "status/TEST-001")
+            health = payload["steps"][0]["health"]
+            self.assertIsNotNone(health)
+            self.assertEqual(health["progress"], 2)
+            self.assertEqual(health["health_status"], "HEALTHY")
+            self.assertFalse((verify / ".agent" / "local" / "health.json").exists())
+
+            status_verify = root / "verify-health-status"
+            git("clone", "--branch", "status/TEST-001", str(remote), str(status_verify))
+            status = json.loads(
+                (status_verify / ".agent" / "status" / "TEST-001.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(status["task_status"], "completed")
+            self.assertEqual(status["result_branch"], "agent/TEST-001")
+            self.assertEqual(status["health"]["progress"], 2)
+
     def test_step_plan_runs_without_agent_and_pushes_schema3_result(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

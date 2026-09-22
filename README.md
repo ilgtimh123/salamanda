@@ -272,3 +272,39 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
 CI also exercises a real transient systemd user service on the self-hosted runner when the user service manager is available.
+## Long-job health supervision
+
+A long-running step can declare a JSON heartbeat/progress file:
+
+```toml
+[[steps]]
+id = "rescan"
+argv = ["python", "scripts/rescan.py", "--all", "--resume"]
+idempotent = true
+max_attempts = 2
+
+health = {
+  path = ".agent/local/health.json",
+  stale_after_seconds = 1800,
+  startup_grace_seconds = 120,
+  poll_seconds = 5,
+  progress_key = "processed",
+  total_key = "total",
+  phase_key = "phase",
+  progress_stale_after_seconds = 3600,
+  status_publish_seconds = 300
+}
+```
+
+Salamanda treats heartbeat freshness and progress movement as separate signals:
+
+- fresh heartbeat + moving progress → `HEALTHY`;
+- a numeric progress counter moving backwards → `UNKNOWN` (`REGRESSED`);
+- missing heartbeat during startup grace → `STARTING`;
+- stale/missing heartbeat after the configured limit → `STALLED`;
+- fresh heartbeat but unchanged progress beyond its separate limit → `STALLED`;
+- unreadable health JSON with a fresh file → `UNKNOWN`.
+
+`STALLED` is observational by default. Salamanda does **not** kill or restart the process merely because health is stale. GPT remains responsible for deciding recovery policy.
+
+Health state is persisted in SQLite and in the local attempt `health.json`. When configured, live snapshots are also published to a dedicated `status/<TASK-ID>` Git branch, so GPT can inspect progress while the result branch is still running.

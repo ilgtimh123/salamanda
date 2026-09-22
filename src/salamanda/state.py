@@ -33,6 +33,10 @@ class StepRow:
     last_error: str | None
     started_at: float | None
     finished_at: float | None
+    health_status: str | None
+    heartbeat_at: float | None
+    progress_json: str | None
+    health_updated_at: float | None
 
 
 class StateDB:
@@ -81,6 +85,10 @@ class StateDB:
                     last_error TEXT,
                     started_at REAL,
                     finished_at REAL,
+                    health_status TEXT,
+                    heartbeat_at REAL,
+                    progress_json TEXT,
+                    health_updated_at REAL,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (repo_id, task_id, step_id)
                 );
@@ -100,6 +108,20 @@ class StateDB:
                 self._conn.execute(
                     "ALTER TABLE task_state ADD COLUMN source_sha TEXT"
                 )
+            step_columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(step_state)")
+            }
+            for name, sql_type in (
+                ("health_status", "TEXT"),
+                ("heartbeat_at", "REAL"),
+                ("progress_json", "TEXT"),
+                ("health_updated_at", "REAL"),
+            ):
+                if name not in step_columns:
+                    self._conn.execute(
+                        f"ALTER TABLE step_state ADD COLUMN {name} {sql_type}"
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -253,7 +275,8 @@ class StateDB:
             row = self._conn.execute(
                 """
                 SELECT repo_id,task_id,step_id,status,attempts,unit_name,exit_code,
-                       last_error,started_at,finished_at
+                       last_error,started_at,finished_at,health_status,heartbeat_at,
+                       progress_json,health_updated_at
                 FROM step_state
                 WHERE repo_id=? AND task_id=? AND step_id=?
                 """,
@@ -268,7 +291,8 @@ class StateDB:
             rows = self._conn.execute(
                 """
                 SELECT repo_id,task_id,step_id,status,attempts,unit_name,exit_code,
-                       last_error,started_at,finished_at
+                       last_error,started_at,finished_at,health_status,heartbeat_at,
+                       progress_json,health_updated_at
                 FROM step_state
                 WHERE repo_id=? AND task_id=?
                 ORDER BY rowid
@@ -505,7 +529,8 @@ class StateDB:
                 """
                 UPDATE step_state
                 SET status='running',attempts=?,unit_name=?,exit_code=NULL,last_error=NULL,
-                    started_at=?,finished_at=NULL,updated_at=?
+                    started_at=?,finished_at=NULL,health_status=NULL,heartbeat_at=NULL,
+                    progress_json=NULL,health_updated_at=NULL,updated_at=?
                 WHERE repo_id=? AND task_id=? AND step_id=?
                 """,
                 (attempts, unit_name, now, now, repo_id, task_id, step_id),
@@ -524,10 +549,41 @@ class StateDB:
                 """
                 UPDATE step_state
                 SET status='pending',unit_name=NULL,exit_code=NULL,last_error=?,
-                    started_at=NULL,finished_at=NULL,updated_at=?
+                    started_at=NULL,finished_at=NULL,health_status=NULL,heartbeat_at=NULL,
+                    progress_json=NULL,health_updated_at=NULL,updated_at=?
                 WHERE repo_id=? AND task_id=? AND step_id=?
                 """,
                 (error, time.time(), repo_id, task_id, step_id),
+            )
+
+    def update_step_health(
+        self,
+        repo_id: str,
+        task_id: str,
+        step_id: str,
+        health_status: str,
+        heartbeat_at: float | None,
+        progress_json: str,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE step_state
+                SET health_status=?,heartbeat_at=?,progress_json=?,
+                    health_updated_at=?,updated_at=?
+                WHERE repo_id=? AND task_id=? AND step_id=?
+                """,
+                (
+                    health_status,
+                    heartbeat_at,
+                    progress_json,
+                    now,
+                    now,
+                    repo_id,
+                    task_id,
+                    step_id,
+                ),
             )
 
     def mark_step_skipped(

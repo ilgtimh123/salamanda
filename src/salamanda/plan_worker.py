@@ -8,6 +8,7 @@ from .config import Config, RepoConfig
 from .evaluation import EvaluationReport, render_summary, run_evaluators
 from .executor import ExecutionLost, build_executor, preflight_step
 from .gitops import GitRepo
+from .health import HealthMonitor
 from .outbox import Publication, ResultOutbox
 from .resource import ResourceManager
 from .state import StateDB
@@ -82,6 +83,21 @@ def _write_attempt_start(
         "idempotent": step.idempotent,
         "success_exit_codes": list(step.success_exit_codes),
         "unit_name": unit_name,
+        "health": (
+            {
+                "path": step.health.path,
+                "stale_after_seconds": step.health.stale_after_seconds,
+                "startup_grace_seconds": step.health.startup_grace_seconds,
+                "poll_seconds": step.health.poll_seconds,
+                "progress_key": step.health.progress_key,
+                "total_key": step.health.total_key,
+                "phase_key": step.health.phase_key,
+                "progress_stale_after_seconds": step.health.progress_stale_after_seconds,
+                "status_publish_seconds": step.health.status_publish_seconds,
+            }
+            if step.health is not None
+            else None
+        ),
         "started_at": _utcnow(),
     }
     (root / "plan.json").write_text(
@@ -117,17 +133,30 @@ def _step_payload(
     task_id: str,
 ) -> list[dict]:
     rows = state.list_steps(repo_id, task_id)
-    return [
-        {
-            "step_id": row.step_id,
-            "status": row.status,
-            "attempts": row.attempts,
-            "unit_name": row.unit_name,
-            "exit_code": row.exit_code,
-            "last_error": row.last_error,
-        }
-        for row in rows
-    ]
+    payload: list[dict] = []
+    for row in rows:
+        health = None
+        if row.progress_json:
+            try:
+                value = json.loads(row.progress_json)
+                health = value if isinstance(value, dict) else None
+            except (TypeError, ValueError, json.JSONDecodeError):
+                health = None
+        payload.append(
+            {
+                "step_id": row.step_id,
+                "status": row.status,
+                "attempts": row.attempts,
+                "unit_name": row.unit_name,
+                "exit_code": row.exit_code,
+                "last_error": row.last_error,
+                "health_status": row.health_status,
+                "heartbeat_at": row.heartbeat_at,
+                "health_updated_at": row.health_updated_at,
+                "health": health,
+            }
+        )
+    return payload
 
 
 def _summary_text(
@@ -153,6 +182,22 @@ def _summary_text(
             f"| {row['step_id']} | **{row['status']}** | "
             f"{row['attempts']} | {exit_value} |\n"
         )
+    health_rows = [row for row in steps if row.get("health") is not None]
+    if health_rows:
+        text += "\n## Live health\n\n"
+        text += f"- Status branch: `status/{task.id}`\n"
+        for row in health_rows:
+            health = row.get("health") or {}
+            percent = health.get("percent")
+            progress = (
+                f"{percent:.1f}%"
+                if isinstance(percent, (int, float))
+                else health.get("progress_status", "UNKNOWN")
+            )
+            text += (
+                f"- `{row['step_id']}`: **{health.get('health_status', 'UNKNOWN')}** "
+                f"({progress}) - {health.get('reason', '')}\n"
+            )
     if error:
         clean = error.replace("\x00", "")[-12000:]
         text += "\n## Reason GPT is needed\n\n"
@@ -162,6 +207,59 @@ def _summary_text(
 
 def _failure_report() -> EvaluationReport:
     return EvaluationReport(verdict="FAIL", results=())
+
+
+def _publish_terminal_live_status(
+    *,
+    cfg: Config,
+    repo_cfg: RepoConfig,
+    repo: GitRepo,
+    task: TaskSpec,
+    state: StateDB,
+    final_status: str,
+    result_branch: str,
+) -> None:
+    if not any(step.health is not None for step in task.steps):
+        return
+    steps = _step_payload(state, repo_cfg.id, task.id)
+    health_rows = [row for row in steps if row.get("health") is not None]
+    health = health_rows[-1]["health"] if health_rows else None
+    task_row = state.get_task(repo_cfg.id, task.id)
+    payload = {
+        "schema": 1,
+        "task_id": task.id,
+        "task_hash": task.spec_hash,
+        "repo_id": repo_cfg.id,
+        "task_status": final_status,
+        "execution_backend": cfg.execution.backend,
+        "result_branch": result_branch,
+        "status_branch": f"status/{task.id}",
+        "source_sha": task_row.source_sha,
+        "health": health,
+        "steps": steps,
+        "updated_at": _utcnow(),
+    }
+    error_path = (
+        cfg.controller.workspace_root
+        / "artifacts"
+        / repo_cfg.id
+        / task.id
+        / "terminal_status_publish_error.txt"
+    )
+    try:
+        repo.publish_status(
+            task.id,
+            payload,
+            task_row.source_sha or task.base_branch or repo_cfg.branch,
+            cfg.controller.workspace_root / "status" / repo_cfg.id,
+        )
+        error_path.unlink(missing_ok=True)
+    except Exception as exc:
+        error_path.parent.mkdir(parents=True, exist_ok=True)
+        error_path.write_text(
+            f"{type(exc).__name__}: {exc}\n",
+            encoding="utf-8",
+        )
 
 
 def _stage_publication(
@@ -252,6 +350,15 @@ def _publish_staged(
             state.mark_needs_gpt(repo_cfg.id, task.id, error)
             completed = False
 
+        _publish_terminal_live_status(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            repo=repo,
+            task=task,
+            state=state,
+            final_status=publication.final_status,
+            result_branch=branch,
+        )
         outbox.remove(repo_cfg.id, task.id)
         return WorkResult(
             completed=completed,
@@ -340,6 +447,9 @@ def _terminal_failure(
         "branch": branch,
         "base_branch": base_branch,
         "source_sha": task_row.source_sha,
+        "status_branch": (
+            f"status/{task.id}" if any(step.health is not None for step in task.steps) else None
+        ),
         "error": error[-16000:],
         "changed_paths": changed_paths,
         "out_of_scope_paths": out_of_scope_paths or [],
@@ -730,6 +840,49 @@ def execute_plan_task(
                     or task.timeout_minutes
                     or cfg.agent.timeout_minutes
                 )
+                health_monitor = None
+                if step.health is not None:
+                    def publish_health(snapshot):
+                        status_payload = {
+                            "schema": 1,
+                            "task_id": task.id,
+                            "task_hash": task.spec_hash,
+                            "repo_id": repo_cfg.id,
+                            "task_status": "running",
+                            "execution_backend": cfg.execution.backend,
+                            "result_branch": branch,
+                            "status_branch": f"status/{task.id}",
+                            "source_sha": task_row.source_sha,
+                            "step": {
+                                "id": step.id,
+                                "attempt": step_attempt,
+                                "status": "running",
+                            },
+                            "health": snapshot.to_dict(),
+                            "updated_at": _utcnow(),
+                        }
+                        repo.publish_status(
+                            task.id,
+                            status_payload,
+                            task_row.source_sha or base_ref,
+                            cfg.controller.workspace_root / "status" / repo_cfg.id,
+                        )
+
+                    running_row = state.get_step(
+                        repo_cfg.id, task.id, step.id
+                    )
+                    health_monitor = HealthMonitor(
+                        worktree=worktree,
+                        spec=step.health,
+                        state=state,
+                        repo_id=repo_cfg.id,
+                        task_id=task.id,
+                        step_id=step.id,
+                        attempt_root=attempt_root,
+                        started_at=running_row.started_at or 0.0,
+                        publish_callback=publish_health,
+                    )
+                    health_monitor.start()
                 try:
                     execution = executor.run_or_resume(
                         worktree=worktree,
@@ -834,6 +987,9 @@ def execute_plan_task(
                         worktree=worktree,
                         branch=branch,
                     )
+                finally:
+                    if health_monitor is not None:
+                        health_monitor.stop()
 
                 resources.release(
                     step.resource_group,
@@ -1082,6 +1238,9 @@ def execute_plan_task(
             "branch": branch,
             "base_branch": base_branch,
         "source_sha": task_row.source_sha,
+            "status_branch": (
+                f"status/{task.id}" if any(step.health is not None for step in task.steps) else None
+            ),
             "changed_paths": changed,
             "steps": steps,
             "tests": list(task.test_commands),

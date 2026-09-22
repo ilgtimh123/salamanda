@@ -23,6 +23,19 @@ class EvaluatorSpec:
 
 
 @dataclass(frozen=True)
+class HealthSpec:
+    path: str
+    stale_after_seconds: int
+    startup_grace_seconds: int
+    poll_seconds: float
+    progress_key: str | None
+    total_key: str | None
+    phase_key: str | None
+    progress_stale_after_seconds: int | None
+    status_publish_seconds: int
+
+
+@dataclass(frozen=True)
 class StepSpec:
     id: str
     argv: tuple[str, ...]
@@ -35,6 +48,7 @@ class StepSpec:
     max_attempts: int
     retry_delay_seconds: int
     success_exit_codes: tuple[int, ...]
+    health: HealthSpec | None = None
     when_step: str | None = None
     when_exit_codes: tuple[int, ...] = ()
 
@@ -158,6 +172,82 @@ def _validate_step_graph(path: Path, steps: tuple[StepSpec, ...]) -> None:
         visit(step.id)
 
 
+def _parse_health(path: Path, step_id: str, raw: Any) -> HealthSpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: step {step_id!r} health must be a table")
+
+    health_type = str(raw.get("type", "json_file")).strip()
+    if health_type != "json_file":
+        raise ValueError(
+            f"{path}: step {step_id!r} health.type currently supports only 'json_file'"
+        )
+
+    health_path = str(raw.get("path", "")).strip()
+    candidate = Path(health_path)
+    if not health_path or candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError(
+            f"{path}: step {step_id!r} health.path must be a safe relative path"
+        )
+
+    stale_after = int(raw.get("stale_after_seconds", 0))
+    if stale_after < 1 or stale_after > 7 * 24 * 3600:
+        raise ValueError(
+            f"{path}: step {step_id!r} health.stale_after_seconds must be 1..604800"
+        )
+
+    startup_grace = int(raw.get("startup_grace_seconds", min(60, stale_after)))
+    if startup_grace < 0 or startup_grace > 7 * 24 * 3600:
+        raise ValueError(
+            f"{path}: step {step_id!r} health.startup_grace_seconds must be 0..604800"
+        )
+
+    poll_seconds = float(raw.get("poll_seconds", 5.0))
+    if poll_seconds < 0.5 or poll_seconds > 300:
+        raise ValueError(
+            f"{path}: step {step_id!r} health.poll_seconds must be 0.5..300"
+        )
+
+    progress_stale_raw = raw.get("progress_stale_after_seconds")
+    progress_stale = (
+        int(progress_stale_raw) if progress_stale_raw is not None else None
+    )
+    if progress_stale is not None and (progress_stale < 1 or progress_stale > 7 * 24 * 3600):
+        raise ValueError(
+            f"{path}: step {step_id!r} health.progress_stale_after_seconds must be 1..604800"
+        )
+
+    status_publish = int(raw.get("status_publish_seconds", 300))
+    if status_publish < 30 or status_publish > 3600:
+        raise ValueError(
+            f"{path}: step {step_id!r} health.status_publish_seconds must be 30..3600"
+        )
+
+    def optional_key(name: str) -> str | None:
+        value = raw.get(name)
+        if value is None:
+            return None
+        value = str(value).strip()
+        if not value:
+            raise ValueError(
+                f"{path}: step {step_id!r} health.{name} cannot be empty"
+            )
+        return value
+
+    return HealthSpec(
+        path=health_path,
+        stale_after_seconds=stale_after,
+        startup_grace_seconds=startup_grace,
+        poll_seconds=poll_seconds,
+        progress_key=optional_key("progress_key"),
+        total_key=optional_key("total_key"),
+        phase_key=optional_key("phase_key"),
+        progress_stale_after_seconds=progress_stale,
+        status_publish_seconds=status_publish,
+    )
+
+
 def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
     if raw is None:
         return ()
@@ -207,6 +297,8 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
         profile = str(item.get("profile", "default")).strip()
         if not RESOURCE_GROUP_RE.match(profile):
             raise ValueError(f"{path}: invalid profile {profile!r}")
+
+        health = _parse_health(path, step_id, item.get("health"))
 
         timeout = item.get("timeout_minutes")
         timeout = int(timeout) if timeout is not None else None
@@ -271,6 +363,7 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
                 max_attempts=max_attempts,
                 retry_delay_seconds=retry_delay_seconds,
                 success_exit_codes=success_exit_codes,
+                health=health,
                 when_step=when_step,
                 when_exit_codes=when_exit_codes,
             )

@@ -246,3 +246,35 @@ It never reruns an already-completed step merely because a Git push failed. If d
 Do not put large datasets, videos, model weights or huge logs in task files or ordinary Git history.
 
 Store only references/checksums and keep large artifacts in suitable local/object storage.
+## Long-job health
+
+A step may declare `health` as an inline TOML table. `type` currently defaults to and only supports `json_file`.
+
+Required fields:
+
+- `path`: safe relative path inside the worktree;
+- `stale_after_seconds`: heartbeat/file-mtime age after which health becomes `STALLED`.
+
+Optional fields:
+
+- `startup_grace_seconds`: time allowed for the file to appear;
+- `poll_seconds`: local sampling interval (0.5–300 seconds);
+- `progress_key`: dotted JSON path for a numeric progress counter;
+- `total_key`: dotted JSON path for a numeric total;
+- `phase_key`: dotted JSON path for an intentionally public phase label;
+- `progress_stale_after_seconds`: separate limit for unchanged progress while heartbeat remains fresh;
+- `status_publish_seconds`: Git status publication interval, 30–3600 seconds, default 300.
+
+Example health JSON:
+
+```json
+{
+  "processed": 58213,
+  "total": 100000,
+  "phase": "classify"
+}
+```
+
+Salamanda uses the file modification time as the heartbeat timestamp. The recommended location is `.agent/local/...`; this namespace is excluded from result diffs/commits so health/control-plane files do not become deliverables. It publishes only selected numeric progress/total values and the explicitly configured phase label, not the complete JSON file.
+
+`STALLED` means "the declared health evidence is stale". It does not authorize Salamanda to kill, restart, or invent a recovery command.

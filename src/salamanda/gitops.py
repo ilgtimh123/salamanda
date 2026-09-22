@@ -121,7 +121,8 @@ class GitRepo:
                 if i + 1 < len(parts) and parts[i + 1]:
                     path = parts[i + 1]
                     i += 1
-            paths.append(path)
+            if not (path == ".agent/local" or path.startswith(".agent/local/")):
+                paths.append(path)
             i += 1
         return sorted(set(paths))
 
@@ -153,13 +154,98 @@ class GitRepo:
 
     @staticmethod
     def commit_and_push(worktree: Path, branch: str, message: str) -> str:
-        run(["git", "add", "-A"], cwd=worktree)
+        run(
+            ["git", "add", "-A", "--", ".", ":(exclude).agent/local/**"],
+            cwd=worktree,
+        )
         staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=worktree).returncode != 0
         if staged:
             run(["git", "commit", "-m", message], cwd=worktree, timeout=180)
         sha = run(["git", "rev-parse", "HEAD"], cwd=worktree).strip()
         run(["git", "push", "--set-upstream", "origin", f"HEAD:{branch}"], cwd=worktree, timeout=600)
         return sha
+
+    def publish_status(
+        self,
+        task_id: str,
+        payload: dict,
+        base_ref: str,
+        status_root: Path,
+    ) -> str:
+        branch = f"status/{task_id}"
+        clone = status_root / task_id
+        status_root.mkdir(parents=True, exist_ok=True)
+
+        if not (clone / ".git").exists():
+            if clone.exists():
+                shutil.rmtree(clone)
+            run(
+                [
+                    "git",
+                    "clone",
+                    "--filter=blob:none",
+                    "--no-tags",
+                    self.url,
+                    str(clone),
+                ],
+                timeout=max(self.fetch_timeout, 600),
+            )
+            self._ensure_identity(clone)
+
+        run(
+            ["git", "fetch", "--quiet", "--prune", "--no-tags", "origin"],
+            cwd=clone,
+            timeout=self.fetch_timeout,
+        )
+        remote_exists = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+            cwd=clone,
+        ).returncode == 0
+        local_exists = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            cwd=clone,
+        ).returncode == 0
+
+        remote_sha = None
+        if remote_exists:
+            remote_sha = run(
+                ["git", "rev-parse", f"origin/{branch}"],
+                cwd=clone,
+            ).strip()
+
+        base_exists = subprocess.run(
+            ["git", "cat-file", "-e", f"{base_ref}^{{commit}}"],
+            cwd=clone,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        start_ref = base_ref if base_exists else f"origin/{self.branch}"
+        run(["git", "checkout", "--quiet", "-B", branch, start_ref], cwd=clone)
+        run(["git", "clean", "-fd"], cwd=clone)
+        path = clone / ".agent" / "status" / f"{task_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        relative = path.relative_to(clone).as_posix()
+        run(["git", "add", "--", relative], cwd=clone)
+        staged = subprocess.run(
+            ["git", "diff", "--cached", "--quiet"], cwd=clone
+        ).returncode != 0
+        if staged:
+            health = str(payload.get("health", {}).get("health_status") or "UNKNOWN")
+            run(
+                ["git", "commit", "-m", f"status({task_id}): {health}"],
+                cwd=clone,
+                timeout=180,
+            )
+        push = ["git", "push", "--set-upstream"]
+        if remote_sha is not None:
+            push.append(f"--force-with-lease=refs/heads/{branch}:{remote_sha}")
+        push.extend(["origin", f"HEAD:{branch}"])
+        run(push, cwd=clone, timeout=90)
+        return branch
 
     @staticmethod
     def write_result(worktree: Path, task_id: str, payload: dict) -> Path:
