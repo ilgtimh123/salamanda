@@ -744,19 +744,9 @@ def execute_plan_task(
                         step.resource_group,
                         resource_owner,
                     )
-                    abandoned_owner = resources.owner(
-                        repo_cfg.id,
-                        task.id,
-                        step.id,
-                        max(1, row.attempts),
-                    )
-                    resources.release(
-                        step.resource_group,
-                        abandoned_owner,
-                    )
                     if (
                         step.idempotent
-                        and row.attempts < step.max_attempts
+                        and step_attempt < step.max_attempts
                     ):
                         state.mark_step_pending(
                             repo_cfg.id,
