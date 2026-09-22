@@ -139,11 +139,23 @@ def _evaluate_one(worktree: Path, spec: EvaluatorSpec) -> EvaluationResult:
                 actual,
                 bool(cfg.get("publish_actual", False)),
             )
+            key_label = str(cfg.get("key", "$"))
+            message = (
+                f"{cfg['path']}::{key_label} {op} {expected!r}; "
+                f"actual={public_actual!r}"
+            )
             return _outcome(
                 spec,
                 passed,
-                (
-                    f"{cfg['path']}::{cfg.get('key', '
+                message,
+                {
+                    "path": str(cfg["path"]),
+                    "key": key_label,
+                    "op": op,
+                    "expected": expected,
+                    "actual": public_actual,
+                },
+            )
         except (OSError, UnicodeError, json.JSONDecodeError, KeyError, IndexError, ValueError, TypeError) as exc:
             return _unknown(spec, f"{cfg['path']}: cannot evaluate JSON: {exc}", {"path": str(cfg["path"])})
 
