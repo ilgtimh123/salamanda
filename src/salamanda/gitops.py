@@ -135,6 +135,15 @@ class GitRepo:
         run(["git", "diff", "--check"], cwd=worktree)
 
     @staticmethod
+    def reset_worktree(worktree: Path) -> None:
+        """Discard task-produced changes before publishing a failure manifest."""
+        run(["git", "reset", "--hard", "HEAD"], cwd=worktree)
+        run(
+            ["git", "clean", "-fd", "--exclude=.agent/local/"],
+            cwd=worktree,
+        )
+
+    @staticmethod
     def commit_and_push(worktree: Path, branch: str, message: str) -> str:
         run(["git", "add", "-A"], cwd=worktree)
         staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=worktree).returncode != 0
