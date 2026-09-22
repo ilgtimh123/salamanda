@@ -362,6 +362,8 @@ class ExecutionTests(unittest.TestCase):
 
                 helper.terminate()
                 helper.wait(timeout=5)
+                if helper.stdout is not None:
+                    helper.stdout.close()
 
                 result = executor.run_or_resume(
                     worktree=worktree,
@@ -382,6 +384,8 @@ class ExecutionTests(unittest.TestCase):
                 if helper.poll() is None:
                     helper.kill()
                     helper.wait(timeout=5)
+                if helper.stdout is not None and not helper.stdout.closed:
+                    helper.stdout.close()
                 executor.cleanup(unit)
 
     def test_recovered_resource_reservation_can_be_released(self):
