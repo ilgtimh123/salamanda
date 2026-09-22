@@ -3,7 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import os
+import re
 import tomllib
+
+REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -190,8 +193,8 @@ def load_config(path: str | Path) -> Config:
     seen: set[str] = set()
     for item in raw.get("repos", []):
         rid = str(item["id"]).strip()
-        if not rid or rid in seen:
-            raise ValueError(f"duplicate or empty repo id: {rid!r}")
+        if not REPO_ID_RE.match(rid) or rid in seen:
+            raise ValueError(f"duplicate or unsafe repo id: {rid!r}")
         seen.add(rid)
         override = item.get("agent_command")
         repos.append(
