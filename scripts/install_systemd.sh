@@ -6,8 +6,8 @@ VENV="${SALAMANDA_VENV:-$ROOT/.venv}"
 CONFIG="${SALAMANDA_CONFIG:-$ROOT/config.toml}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SERVICE="$UNIT_DIR/salamanda.service"
-USER_NAME="${SALAMANDA_USER:-$USER}"
-UID_NUM="$(id -u "$USER_NAME")"
+USER_NAME="$USER"
+UID_NUM="$(id -u)"
 
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install -U pip
