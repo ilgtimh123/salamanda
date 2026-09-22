@@ -1,200 +1,205 @@
 # Salamanda
 
-Salamanda is a lightweight, self-hosted **multi-repository coding-agent orchestrator**. It watches several Git repositories, discovers task files committed by ChatGPT or a human, runs a configured coding agent in an isolated Git worktree, validates the result, and pushes a task branch back to GitHub.
+Salamanda is a lightweight self-hosted deterministic Git task orchestrator.
 
-The controller is intentionally deterministic when idle: **Git polling does not invoke an LLM**. The LLM/coding-agent process starts only after a runnable task appears.
+The intended control model is:
 
-## What it solves
+~~~text
+GPT / ChatGPT = reasoning and planning
+        |
+        | writes an exact task/playbook
+        v
+      GitHub = durable mailbox
+        |
+        v
+   Salamanda = executor/supervisor/verifier
+        |
+        v
+ systemd user services = durable Linux processes
+        |
+        v
+      GitHub result/evidence
+        |
+        v
+GPT reasons about the next task
+~~~
 
-- One Ubuntu server can monitor **five or more repositories** from a single process.
-- Each repository is cloned once; later checks use incremental `git fetch` rather than recloning.
-- Five repos on a five-minute interval are automatically staggered to roughly one scan per minute.
-- Each repo can have its own ChatGPT conversation without using the chat transcript as the system of record.
-- A task is durable in Git under `.agent/tasks/`.
-- A worker runs separately from ChatGPT, so ChatGPT does not need to stay open or wait.
-- The result is validated, committed, and pushed immediately to `agent/<TASK-ID>`.
-- Failures are retried with configurable backoff and recorded in SQLite/result manifests.
-- A daemon restart recovers tasks that were interrupted while marked `running`.
+Salamanda is deliberately not the high-level brain. In preferred step mode, GPT supplies exact argv, dependencies, accepted outcomes, retry rules, resource group, runtime profile and acceptance evidence. Salamanda follows that contract and stops with NEEDS_GPT when the contract does not cover what happened.
 
-## Execution model
+The older local coding-agent path remains only for migration compatibility.
 
-```text
-ChatGPT / human
-    |
-    | commit TASK.md
-    v
-GitHub repo A ----+
-GitHub repo B ----+
-GitHub repo C ----+--> Salamanda controller --> queue --> worker --> agent command
-GitHub repo D ----+          |                              |
-GitHub repo E ----+          |                              v
-                              +---------------------- test / scope check
-                                                             |
-                                                             v
-                                                    commit + push branch
-```
+## Core properties
+
+- Persistent clones and isolated Git worktrees.
+- Immutable task identity: one task ID maps to one task hash forever.
+- Atomic task claim before worker dispatch.
+- One controller process per workspace.
+- Deterministic step DAG with declared order and dependencies.
+- Conditional branches based on explicit prior-step exit codes.
+- Exact argv arrays; step mode does not require shell command strings.
+- Runtime profiles for PATH/venv/environment and local secret env files.
+- Named resource groups with restart-safe reservations.
+- systemd --user production backend for detached long-running processes.
+- Durable per-step completion marker on disk.
+- Safe recovery after controller restart; no blind replay of non-idempotent work.
+- Evidence-first evaluation with PASS/WARN/FAIL/UNKNOWN.
+- Durable local result outbox before Git push.
+- publish_pending retries Git publication without rerunning completed commands.
+- Raw stdout/stderr stays local; GitHub receives structured evidence by default.
+- Out-of-scope Git changes are rejected immediately after the offending step.
 
 ## Quick start
 
-Requirements: Linux, Python 3.11+, Git, repository credentials, Ollama for the built-in local worker (or another coding-agent CLI).
+Requirements: Linux, Python 3.11+, Git, and repository credentials.
 
-```bash
+~~~bash
 git clone https://github.com/nguyen1234asdasd/salamanda.git
 cd salamanda
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -e .
 cp config.example.toml config.toml
-```
+~~~
 
-The example config uses the built-in Ollama worker (`python3 -m salamanda.local_agent`), defaulting to `qwen3:8b` at `http://127.0.0.1:11434`. Override with `SALAMANDA_OLLAMA_MODEL` / `SALAMANDA_OLLAMA_URL`, or replace `[agent].command` with Codex/OpenCode/Aider/another coding-agent CLI.
+For production on Ubuntu:
 
-The built-in local worker is deliberately restricted to repository file operations (`list/read/write/replace/finish`). It has no Git or shell tool. Salamanda itself owns fetch, worktrees, validation, commit and push.
-
-Dry check:
-
-```bash
-salamanda --config config.toml scan
-salamanda --config config.toml status
-```
-
-Continuous mode:
-
-```bash
-salamanda --config config.toml run
-```
-
-One-shot mode for debugging:
-
-```bash
-salamanda --config config.toml once
-```
-
-Private repositories require Git credentials for the daemon user; see [`docs/AUTH.md`](docs/AUTH.md). Keep credentials outside the repo/task files.
-
-Persistent systemd install:
-
-```bash
+~~~bash
 bash scripts/install_systemd.sh
-# review config.toml first
-sudo systemctl restart salamanda
-sudo systemctl status salamanda --no-pager
-```
+systemctl --user status salamanda --no-pager
+journalctl --user -u salamanda -n 200 --no-pager
+~~~
 
-## Task file
+The installer enables user lingering and installs Salamanda as a user service. Step jobs are sibling transient user services, so restarting the Salamanda controller does not intentionally kill an in-flight step.
 
-Commit a file such as `.agent/tasks/TELEHUB-20260922-001.md` to the repository's base branch:
+## Preferred task format
 
-```md
+A GPT-authored task lives under .agent/tasks/*.md.
+
+~~~toml
 +++
-id = "TELEHUB-20260922-001"
+id = "TELEHUB-20260923-001"
 status = "pending"
-timeout_minutes = 45
-result_branch = "agent/TELEHUB-20260922-001"
-allowed_paths = ["app/**", "tests/**"]
-test_commands = ["python -m pytest -q"]
-commit_message = "agent(TELEHUB-20260922-001): finish metadata fallback"
+priority = 80
+result_branch = "agent/TELEHUB-20260923-001"
+allowed_paths = ["app/**", "tests/**", "reports/**"]
+
+[[steps]]
+id = "probe"
+argv = ["python", "tools/probe.py"]
+profile = "telehub"
+resource_group = "network"
+idempotent = true
+max_attempts = 2
+retry_delay_seconds = 10
+success_exit_codes = [0, 10]
+
+[[steps]]
+id = "normal-path"
+argv = ["python", "tools/normal.py"]
+depends_on = ["probe"]
+when = { step = "probe", exit_codes = [0] }
+profile = "telehub"
+idempotent = true
+
+[[steps]]
+id = "repair-path"
+argv = ["python", "tools/repair.py"]
+depends_on = ["probe"]
+when = { step = "probe", exit_codes = [10] }
+profile = "telehub"
+idempotent = true
+
+[[evaluators]]
+id = "report-complete"
+type = "json_value"
+severity = "error"
+path = "reports/result.json"
+key = "status"
+op = "eq"
+expected = "complete"
 +++
+~~~
 
-# Objective
-Implement the metadata fallback completely.
+The branch tree is authored by GPT. Salamanda only evaluates declared machine-readable conditions.
 
-# Acceptance criteria
-- Existing API remains compatible.
-- Tests pass.
-- Do not change files outside the allowlist.
-```
+See docs/TASK_FORMAT.md and docs/EVALUATION.md.
 
-After discovery, Salamanda creates/reuses the task worktree and branch, invokes the agent, validates changed paths, runs tests, writes `.agent/results/TELEHUB-20260922-001.json`, commits, and pushes the branch immediately.
+## Runtime profiles and secrets
 
-## Deterministic evaluation
+Runtime profiles are local machine knowledge:
 
-Salamanda can now verify task-defined evidence after execution instead of equating a successful process exit with a successful task. Task front matter may include `[[evaluators]]` for JSON values, files, file sizes, CSV row counts, regex evidence, glob counts, and SHA-256 checks.
+~~~toml
+[profiles.telehub]
+path_prepend = ["/srv/telehub/.venv/bin"]
+environment = { PYTHONUNBUFFERED = "1" }
+env_file = "~/.config/salamanda/secrets/telehub.env"
+~~~
 
-Required evidence that cannot be verified is `UNKNOWN` and blocks completion; warning-only checks can produce `completed_with_warnings`. Results are written both as schema-2 JSON and a compact Markdown summary for GPT review. See [`docs/EVALUATION.md`](docs/EVALUATION.md).
+Task files reference only profile = "telehub". Secret values never need to enter Git.
 
-## Five-chat rule
+## Resource groups
 
-See [`docs/CHATGPT_5_REPO_RULE.md`](docs/CHATGPT_5_REPO_RULE.md). The core rule is **one chat = one repo slot; Git = durable state**. When a chat becomes too long, write a repo handoff and continue in a fresh chat instead of relying on old conversation context.
+~~~toml
+[execution.resource_groups]
+default = 2
+cpu-heavy = 1
+disk-heavy = 1
+network = 3
+~~~
 
-The example mapping is:
+A running step owns a stable resource reservation keyed by repo/task/step/attempt. On controller restart, reservations are rebuilt from durable state before normal work resumes.
 
-```text
-Chat A -> telehub
-Chat B -> AI-comment
-Chat C -> training
-Chat D -> aff
-Chat E -> AI-dance
-```
+## Long jobs and recovery
 
-## Polling strategy
+Production step mode uses transient systemd --user services. Salamanda records task and step state in SQLite, an immutable local copy of the task specification, per-attempt artifacts, a durable runner-result.json written before normal process exit, and systemd unit identity for a still-running attempt.
 
-For 5 repos with `poll_seconds = 300` and automatic staggering:
+If the controller restarts:
 
-```text
-minute 0 -> repo A
-minute 1 -> repo B
-minute 2 -> repo C
-minute 3 -> repo D
-minute 4 -> repo E
-minute 5 -> repo A again
-```
+- completed marker exists -> recover completion;
+- systemd unit still exists -> reattach and monitor;
+- execution handle is lost and step is idempotent with retries left -> retry is allowed;
+- execution handle is lost and safe replay is not declared -> NEEDS_GPT.
 
-A scan performs an incremental fetch and task-directory check. It does **not** load an LLM. When a task starts, worker completion is detected from the local process itself; a successful result is pushed immediately rather than waiting for the next five-minute scan.
+There is no blind replay of a non-idempotent step.
 
-For lower latency later, GitHub webhooks can wake the same dispatcher immediately while the five-minute poll remains a watchdog/fallback.
+## Publication durability
 
-## Concurrency
+Execution and Git publication are separate phases:
 
-`max_parallel_tasks = 2` means the controller may work on two repositories concurrently while still monitoring all five. Salamanda permits only one active task per repo by default, preventing two agents from racing inside the same repository.
+~~~text
+RUNNING
+  -> validation/evaluation
+  -> local outbox staged
+  -> PUBLISH_PENDING
+  -> Git commit/push
+  -> COMPLETED | NEEDS_GPT
+~~~
 
-When using a RAM-heavy local model, reduce this to `1` if you want to serialize LLM work; repository polling remains independent and continues covering all configured repos.
+If GitHub/network publication fails, Salamanda retries publication from the outbox. It does not rerun already-finished steps just because a push failed.
 
-## Reliability
+## Evidence and logs
 
-- SQLite persists repo/task state.
-- Changed task specs can requeue a completed/failed task intentionally.
-- Failed attempts use configurable backoff.
-- Safe failed attempts are checkpointed to their task branch.
-- On controller restart, stale `running` tasks are recovered to `retry`.
-- A result is pushed as soon as its worker finishes; polling only discovers new work.
+Terminal results are published as:
 
-## Safety
+~~~text
+.agent/results/<TASK-ID>.json
+.agent/results/<TASK-ID>.summary.md
+~~~
 
-Salamanda rejects Git changes outside each task's `allowed_paths` and does not give the built-in local agent Git/shell tools. However, path validation is not a full OS sandbox. Run Salamanda under a dedicated unprivileged Linux account; for stronger isolation put an external agent command inside a container, bubblewrap, or VM. Do not grant the service passwordless sudo.
+Step-mode results use schema 3 and include structured step/evaluator evidence. Raw command output is retained under local artifacts rather than copied into GitHub, reducing accidental secret leakage.
 
-Task-supplied validation commands are prefix-allowlisted and shell metacharacters are rejected by default. Secrets belong in the server environment/credential manager, never in task files.
+## Polling
 
-## Large files
+Repository polling is deterministic and does not invoke an LLM. With five repos and poll_seconds = 300, automatic staggering spreads scans across the five-minute window.
 
-A task instruction file must remain small (Salamanda caps it at 512 KiB). If by "10G file" you literally mean a 10 GB file, do not put that object in normal Git history. Put only its reference/checksum in the task and store the large artifact in an appropriate artifact/object store or a storage mechanism whose limits fit the file.
+## Legacy mode
 
-## Design references
-
-The architecture was independently developed after reviewing current approaches used by:
-
-- Mad Edge (`mad-core/mad-edge`) for durable queued sessions, scheduling, and cross-repo handoff.
-- OpenHands Automation (`OpenHands/automation`) for separation of scheduling/dispatch from agent execution and run lifecycle.
-- Roomote (`RooCodeInc/Roomote`) for isolated workspaces, parallel repo tasks, and auditable agent execution.
-- GitHub webhooks for event-driven wakeups as an optional optimization.
-
-No source code from those projects is copied into Salamanda.
+Tasks without [[steps]] still enter the older configured [agent].command path. This exists for compatibility while projects migrate. It is not the target architecture.
 
 ## Tests
 
-```bash
+~~~bash
 PYTHONPATH=src python -m unittest discover -s tests -v
-```
+~~~
 
-The integration test creates a disposable bare Git remote, commits a real task, runs the controller with a deterministic fake agent, and verifies that the result branch and result manifest are pushed back to that remote.
-
-## Files
-
-- `src/salamanda/controller.py` — scheduler, staggered polling, dispatch.
-- `src/salamanda/gitops.py` — persistent clones, worktrees, validation, push.
-- `src/salamanda/worker.py` — agent lifecycle, tests, retry checkpoints.
-- `src/salamanda/local_agent.py` — built-in restricted Ollama tool-loop for small local models.
-- `src/salamanda/state.py` — SQLite durable state and crash recovery.
-- `docs/CHATGPT_5_REPO_RULE.md` — five-chat operating contract.
-- `docs/TASK_FORMAT.md` — task/result contract.
-- `systemd/` and `scripts/install_systemd.sh` — persistent Linux service.
+The self-hosted CI suite includes real Git lifecycle tests, deterministic branching, failure publication and scope rejection, durable task/outbox tests, and a real transient systemd --user step when the user manager is available.
