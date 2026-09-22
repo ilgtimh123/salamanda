@@ -517,6 +517,16 @@ def execute_plan_task(
 
                 if resume:
                     if not executor.supports_reattach or not row.unit_name:
+                        abandoned_owner = resources.owner(
+                            repo_cfg.id,
+                            task.id,
+                            step.id,
+                            max(1, row.attempts),
+                        )
+                        resources.release(
+                            step.resource_group,
+                            abandoned_owner,
+                        )
                         if (
                             step.idempotent
                             and row.attempts < step.max_attempts
@@ -666,6 +676,16 @@ def execute_plan_task(
                             resume=resume,
                         )
                 except ExecutionLost as exc:
+                    abandoned_owner = resources.owner(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        max(1, row.attempts),
+                    )
+                    resources.release(
+                        step.resource_group,
+                        abandoned_owner,
+                    )
                     if (
                         step.idempotent
                         and row.attempts < step.max_attempts
