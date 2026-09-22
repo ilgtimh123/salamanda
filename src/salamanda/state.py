@@ -383,6 +383,31 @@ class StateDB:
             )
             return attempts
 
+    def defer_running_plan(
+        self,
+        repo_id: str,
+        task_id: str,
+        retry_after: int,
+        reason: str,
+    ) -> None:
+        """Keep a step plan running but make it ineligible until a future time."""
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE task_state
+                SET status='running',next_retry_at=?,last_error=?,updated_at=?
+                WHERE repo_id=? AND task_id=?
+                """,
+                (
+                    now + max(0, int(retry_after)),
+                    reason[-20000:],
+                    now,
+                    repo_id,
+                    task_id,
+                ),
+            )
+
     def mark_completed(self, repo_id: str, task_id: str, branch: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
