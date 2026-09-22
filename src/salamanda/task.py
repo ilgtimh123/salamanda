@@ -35,6 +35,8 @@ class StepSpec:
     max_attempts: int
     retry_delay_seconds: int
     success_exit_codes: tuple[int, ...]
+    when_step: str | None
+    when_exit_codes: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -125,6 +127,17 @@ def _validate_step_graph(path: Path, steps: tuple[StepSpec, ...]) -> None:
             )
         if step.id in step.depends_on:
             raise ValueError(f"{path}: step {step.id!r} cannot depend on itself")
+        if step.when_step is not None:
+            if step.when_step not in ids:
+                raise ValueError(
+                    f"{path}: step {step.id!r} condition references "
+                    f"missing step {step.when_step!r}"
+                )
+            if step.when_step not in step.depends_on:
+                raise ValueError(
+                    f"{path}: step {step.id!r} conditional source "
+                    f"{step.when_step!r} must also appear in depends_on"
+                )
 
     visiting: set[str] = set()
     visited: set[str] = set()
@@ -221,6 +234,30 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
             )
         success_exit_codes = tuple(dict.fromkeys(int(code) for code in exit_codes_raw))
 
+        when_raw = item.get("when")
+        when_step: str | None = None
+        when_exit_codes: tuple[int, ...] = ()
+        if when_raw is not None:
+            if not isinstance(when_raw, dict):
+                raise ValueError(
+                    f"{path}: step {step_id!r} when must be a table"
+                )
+            when_step = str(when_raw.get("step", "")).strip()
+            codes_raw = when_raw.get("exit_codes")
+            if (
+                not STEP_ID_RE.match(when_step)
+                or not isinstance(codes_raw, list)
+                or not codes_raw
+                or not all(isinstance(code, int) for code in codes_raw)
+            ):
+                raise ValueError(
+                    f"{path}: step {step_id!r} when requires "
+                    "step and non-empty integer exit_codes"
+                )
+            when_exit_codes = tuple(
+                dict.fromkeys(int(code) for code in codes_raw)
+            )
+
         items.append(
             StepSpec(
                 id=step_id,
@@ -234,6 +271,8 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
                 max_attempts=max_attempts,
                 retry_delay_seconds=retry_delay_seconds,
                 success_exit_codes=success_exit_codes,
+                when_step=when_step,
+                when_exit_codes=when_exit_codes,
             )
         )
 
