@@ -274,8 +274,31 @@ class StateDB:
                       SELECT 1 FROM step_state s
                       WHERE s.repo_id=t.repo_id AND s.task_id=t.task_id
                   )
-                ORDER BY t.updated_at ASC
+                ORDER BY t.priority DESC, t.updated_at ASC
                 """
+            ).fetchall()
+            return [TaskRow(**dict(r)) for r in rows]
+
+    def list_recoverable_plans(self) -> list[TaskRow]:
+        now = time.time()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.priority,t.attempts,
+                       t.next_retry_at,t.branch,t.last_error
+                FROM task_state t
+                WHERE t.status IN ('running','publish_pending')
+                  AND t.next_retry_at <= ?
+                  AND EXISTS (
+                      SELECT 1 FROM step_state s
+                      WHERE s.repo_id=t.repo_id AND s.task_id=t.task_id
+                  )
+                ORDER BY
+                    CASE WHEN t.status='running' THEN 0 ELSE 1 END,
+                    t.priority DESC,
+                    t.updated_at ASC
+                """,
+                (now,),
             ).fetchall()
             return [TaskRow(**dict(r)) for r in rows]
 
@@ -359,6 +382,29 @@ class StateDB:
                 """UPDATE task_state SET status=?,last_error=?,next_retry_at=?,updated_at=?
                    WHERE repo_id=? AND task_id=?""",
                 (status, error[-20000:], next_retry, time.time(), repo_id, task_id),
+            )
+
+    def mark_publish_pending(
+        self,
+        repo_id: str,
+        task_id: str,
+        error: str | None = None,
+        retry_after: int = 0,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE task_state
+                SET status='publish_pending',last_error=?,next_retry_at=?,updated_at=?
+                WHERE repo_id=? AND task_id=?
+                """,
+                (
+                    (error or "")[-20000:] or None,
+                    time.time() + max(0, int(retry_after)),
+                    time.time(),
+                    repo_id,
+                    task_id,
+                ),
             )
 
     def mark_needs_gpt(self, repo_id: str, task_id: str, error: str) -> None:
