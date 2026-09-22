@@ -1,5 +1,9 @@
 name: Salamanda tests
 
+concurrency:
+  group: salamanda-tests-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches:
