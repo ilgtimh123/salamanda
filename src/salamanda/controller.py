@@ -110,6 +110,26 @@ class Controller:
                         row.task_id,
                         tuple(step.id for step in task.steps),
                     )
+                    by_id = {step.id: step for step in task.steps}
+                    for step_row in self.state.list_steps(
+                        row.repo_id,
+                        row.task_id,
+                    ):
+                        if (
+                            step_row.status == "running"
+                            and step_row.step_id in by_id
+                        ):
+                            step = by_id[step_row.step_id]
+                            owner = self.resources.owner(
+                                row.repo_id,
+                                row.task_id,
+                                step_row.step_id,
+                                max(1, step_row.attempts),
+                            )
+                            self.resources.reserve(
+                                step.resource_group,
+                                owner,
+                            )
                 self._task_specs[(row.repo_id, row.task_id)] = task
             except Exception as exc:
                 log.exception(
