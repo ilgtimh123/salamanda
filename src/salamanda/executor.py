@@ -233,7 +233,22 @@ class SystemdUserExecutor:
         return f"salamanda-{safe}-{digest}.service"
 
     @staticmethod
-    def _run(args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    def _user_manager_env() -> dict[str, str]:
+        env = os.environ.copy()
+        runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        env["XDG_RUNTIME_DIR"] = runtime
+        env.setdefault(
+            "DBUS_SESSION_BUS_ADDRESS",
+            f"unix:path={runtime}/bus",
+        )
+        return env
+
+    @classmethod
+    def _run(
+        cls,
+        args: list[str],
+        timeout: int = 30,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             args,
             text=True,
@@ -241,7 +256,24 @@ class SystemdUserExecutor:
             stderr=subprocess.STDOUT,
             timeout=timeout,
             check=False,
+            env=cls._user_manager_env(),
         )
+
+    @staticmethod
+    def _runner_result_path(log_path: Path) -> Path:
+        return log_path.parent / "runner-result.json"
+
+    @staticmethod
+    def _load_runner_result(path: Path) -> dict | None:
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if int(raw.get("schema", 0)) != 1:
+                return None
+            return raw
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
 
     def _show(self, unit_name: str) -> dict[str, str]:
         proc = self._run(
@@ -322,12 +354,30 @@ class SystemdUserExecutor:
         attempt_dir = log_path.parent
         attempt_dir.mkdir(parents=True, exist_ok=True)
         spec_path = attempt_dir / "execution.json"
+        runner_result_path = self._runner_result_path(log_path)
+
+        durable = self._load_runner_result(runner_result_path)
+        if durable is not None:
+            returncode = int(durable["returncode"])
+            output = self._journal_tail(unit_name)
+            log_path.write_text(output, encoding="utf-8")
+            return ExecutionResult(
+                returncode=returncode,
+                timed_out=False,
+                started_at=time.time(),
+                finished_at=time.time(),
+                log_path=log_path,
+                output_tail=output,
+                unit_name=unit_name,
+                result="success" if returncode == 0 else "exit-code",
+            )
 
         if not resume:
             payload = {
                 "worktree": str(worktree.resolve()),
                 "cwd": step.cwd,
                 "argv": list(step.argv),
+                "result_path": str(runner_result_path),
                 "env_extra": env_extra,
                 "profile": {
                     "path_prepend": list(profile.path_prepend),
@@ -346,15 +396,13 @@ class SystemdUserExecutor:
                     "--quiet",
                     f"--unit={unit_name}",
                     "--service-type=exec",
-                    "--remain-after-exit",
                     f"--property=RuntimeMaxSec={timeout_seconds}s",
                     "--property=TimeoutStopSec=15s",
                     "--property=KillMode=control-group",
                     "--description=Salamanda deterministic task step",
                     "--",
                     sys.executable,
-                    "-m",
-                    "salamanda.step_runner",
+                    str(Path(__file__).with_name("step_runner.py").resolve()),
                     str(spec_path),
                 ],
                 timeout=30,
@@ -374,7 +422,40 @@ class SystemdUserExecutor:
                 pass
 
         while True:
-            status = self._show(unit_name)
+            durable = self._load_runner_result(runner_result_path)
+            if durable is not None:
+                returncode = int(durable["returncode"])
+                output = self._journal_tail(unit_name)
+                log_path.write_text(output, encoding="utf-8")
+                return ExecutionResult(
+                    returncode=returncode,
+                    timed_out=False,
+                    started_at=started_at,
+                    finished_at=time.time(),
+                    log_path=log_path,
+                    output_tail=output,
+                    unit_name=unit_name,
+                    result="success" if returncode == 0 else "exit-code",
+                )
+            try:
+                status = self._show(unit_name)
+            except ExecutionLost:
+                durable = self._load_runner_result(runner_result_path)
+                if durable is not None:
+                    returncode = int(durable["returncode"])
+                    output = self._journal_tail(unit_name)
+                    log_path.write_text(output, encoding="utf-8")
+                    return ExecutionResult(
+                        returncode=returncode,
+                        timed_out=False,
+                        started_at=started_at,
+                        finished_at=time.time(),
+                        log_path=log_path,
+                        output_tail=output,
+                        unit_name=unit_name,
+                        result="success" if returncode == 0 else "exit-code",
+                    )
+                raise
             if self._is_finished(status):
                 break
             time.sleep(self.config.poll_seconds)
