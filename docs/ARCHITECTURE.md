@@ -53,8 +53,6 @@ pending
   ↓
 running
   ↓
-validating
-  ↓
 publish_pending
   ↓
 completed
@@ -125,7 +123,7 @@ The direct backend is intended for tests and development.
 
 It launches the exact argv with `subprocess.Popen(..., start_new_session=True)`. It cannot reattach after controller death.
 
-A running direct-backend step may only be retried automatically if GPT marked it idempotent and attempts remain.
+If the controller loses a running direct-backend process handle, Salamanda refuses automatic retry even when the step was declared idempotent, because the orphaned process may still be alive. The production `systemd-user` backend is required for safe long-job reattachment.
 
 ### systemd-user
 
