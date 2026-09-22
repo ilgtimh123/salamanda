@@ -13,6 +13,7 @@ from .plan_worker import execute_plan_task
 from .resource import ResourceManager
 from .state import StateDB
 from .task import TaskSpec, parse_task
+from .task_store import TaskStore
 from .worker import execute_task
 
 
@@ -46,6 +47,7 @@ class Controller:
         (root / "repos").mkdir(parents=True, exist_ok=True)
         (root / "runs").mkdir(parents=True, exist_ok=True)
         (root / "artifacts").mkdir(parents=True, exist_ok=True)
+        self.task_store = TaskStore(root / "task_specs")
         self.state = StateDB(root / "state.sqlite3")
         recovered = self.state.recover_legacy_running()
         if recovered:
@@ -80,6 +82,47 @@ class Controller:
             )
             self.repos[rc.id] = RepoRuntime(rc, git, now + i * interval)
 
+        self._load_recovery_specs()
+
+    def _load_recovery_specs(self) -> None:
+        for row in self.state.list_running_plans():
+            try:
+                task = self.task_store.load(
+                    row.repo_id,
+                    row.task_id,
+                    row.spec_hash,
+                )
+                if task is None:
+                    log.error(
+                        "missing local task snapshot repo=%s task=%s",
+                        row.repo_id,
+                        row.task_id,
+                    )
+                    self.state.mark_needs_gpt(
+                        row.repo_id,
+                        row.task_id,
+                        "running task cannot be recovered: immutable local task snapshot is missing",
+                    )
+                    continue
+                if task.steps:
+                    self.state.sync_steps(
+                        row.repo_id,
+                        row.task_id,
+                        tuple(step.id for step in task.steps),
+                    )
+                self._task_specs[(row.repo_id, row.task_id)] = task
+            except Exception as exc:
+                log.exception(
+                    "failed loading task snapshot repo=%s task=%s",
+                    row.repo_id,
+                    row.task_id,
+                )
+                self.state.mark_needs_gpt(
+                    row.repo_id,
+                    row.task_id,
+                    f"task snapshot recovery failed: {type(exc).__name__}: {exc}",
+                )
+
     def close(self) -> None:
         self.pool.shutdown(wait=True, cancel_futures=False)
         self.state.close()
@@ -99,7 +142,11 @@ class Controller:
                     if not task.is_pending:
                         continue
                     row = self.state.upsert_discovered(
-                        rr.cfg.id, task.id, task.spec_hash, task.result_branch
+                        rr.cfg.id,
+                        task.id,
+                        task.spec_hash,
+                        task.result_branch,
+                        task.priority,
                     )
                     if row.spec_hash != task.spec_hash:
                         log.error(
@@ -110,6 +157,7 @@ class Controller:
                             task.spec_hash,
                         )
                         continue
+                    self.task_store.persist(rr.cfg.id, task)
                     if task.steps:
                         self.state.sync_steps(
                             rr.cfg.id,
@@ -178,12 +226,13 @@ class Controller:
             capacity = self.cfg.controller.max_parallel_tasks - len(self.active)
             if capacity <= 0:
                 return
-            rows = self.state.list_ready(self.cfg.controller.max_attempts)
+            running_rows = self.state.list_running_plans()
+            rows = list(running_rows)
             seen = {(row.repo_id, row.task_id) for row in rows}
-            for running in self.state.list_running_plans():
-                key = (running.repo_id, running.task_id)
+            for ready in self.state.list_ready(self.cfg.controller.max_attempts):
+                key = (ready.repo_id, ready.task_id)
                 if key not in seen:
-                    rows.append(running)
+                    rows.append(ready)
                     seen.add(key)
 
             for row in rows:
