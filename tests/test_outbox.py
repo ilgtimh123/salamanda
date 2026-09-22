@@ -20,6 +20,15 @@ class OutboxTests(unittest.TestCase):
             self.assertTrue(path.exists())
             loaded = outbox.load("repo", "TASK-1")
             self.assertEqual(loaded, publication)
+            self.assertEqual(loaded.publish_attempts, 0)
+            self.assertEqual(
+                outbox.record_publish_failure("repo", "TASK-1"),
+                1,
+            )
+            self.assertEqual(
+                outbox.load("repo", "TASK-1").publish_attempts,
+                1,
+            )
             outbox.remove("repo", "TASK-1")
             self.assertIsNone(outbox.load("repo", "TASK-1"))
 
