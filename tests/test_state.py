@@ -38,6 +38,33 @@ class StateTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_step_plan_running_state_is_preserved_for_reattach(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered("r", "TASK-R", "aaa", "agent/TASK-R")
+                db.sync_steps("r", "TASK-R", ("long",))
+                db.mark_running("r", "TASK-R")
+                db.mark_step_running(
+                    "r",
+                    "TASK-R",
+                    "long",
+                    "salamanda-task-r-long.service",
+                )
+                self.assertEqual(db.recover_running(), 0)
+                self.assertEqual(db.get_task("r", "TASK-R").status, "running")
+                self.assertEqual(
+                    db.get_step("r", "TASK-R", "long").status,
+                    "running",
+                )
+                running = db.list_running_plans()
+                self.assertEqual(
+                    [(row.repo_id, row.task_id) for row in running],
+                    [("r", "TASK-R")],
+                )
+            finally:
+                db.close()
+
     def test_step_lifecycle_is_persisted(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.db")
