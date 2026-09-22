@@ -25,10 +25,21 @@ sed   -e "s|CHANGE_ME_PROJECT_DIR|$ROOT|g"   -e "s|CHANGE_ME_CONFIG|$CONFIG|g"  
 # its transient step services then live as sibling user units, so restarting
 # salamanda.service does not kill an in-flight step.
 sudo loginctl enable-linger "$USER_NAME"
+sudo systemctl start "user@$UID_NUM.service"
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_NUM}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
+for _ in {1..40}; do
+  [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
+  sleep 0.25
+done
+if [[ ! -S "$XDG_RUNTIME_DIR/bus" ]]; then
+  echo "ERROR: user manager bus did not appear at $XDG_RUNTIME_DIR/bus" >&2
+  exit 1
+fi
+
+systemctl --user is-system-running >/dev/null || true
 systemctl --user daemon-reload
 systemctl --user enable --now salamanda.service
 
