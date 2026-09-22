@@ -333,6 +333,92 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(payload["out_of_scope_paths"], ["forbidden.txt"])
 
 
+    def test_direct_backend_restart_refuses_duplicate_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "uncertain"
+                argv = [{json.dumps(sys.executable)}, "-c", "print('should not rerun')"]
+                idempotent = true
+                max_attempts = 2
+                +++
+                Simulate a controller restart with an unreattachable direct process.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 2
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(config)
+
+            first = Controller(cfg)
+            try:
+                first.scan_all()
+                self.assertEqual(
+                    first.state.claim_task("demo", "TEST-001", 2),
+                    1,
+                )
+                first.state.mark_step_running(
+                    "demo",
+                    "TEST-001",
+                    "uncertain",
+                    None,
+                )
+            finally:
+                first.close()
+
+            Controller(cfg).run_once()
+
+            verify = root / "verify-direct-restart"
+            git("clone", "--branch", "agent/TEST-001", str(remote), str(verify))
+            payload = json.loads(
+                (verify / ".agent" / "results" / "TEST-001.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(payload["status"], "needs_gpt")
+            self.assertIn(
+                "prior process may still be running",
+                payload["error"],
+            )
+
+            from salamanda.state import StateDB
+
+            state = StateDB(workspace / "state.sqlite3")
+            try:
+                task_row = state.get_task("demo", "TEST-001")
+                step_row = state.get_step("demo", "TEST-001", "uncertain")
+                self.assertEqual(task_row.attempts, 1)
+                self.assertEqual(step_row.attempts, 1)
+                self.assertEqual(step_row.status, "needs_gpt")
+            finally:
+                state.close()
+
     def test_retry_delay_defers_second_attempt_without_blocking_run_once(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
