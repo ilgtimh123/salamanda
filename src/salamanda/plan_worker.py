@@ -26,11 +26,14 @@ def _topological_steps(task: TaskSpec) -> list[StepSpec]:
     ordered: list[StepSpec] = []
     completed: set[str] = set()
     while remaining:
-        ready = sorted(
-            step_id
-            for step_id in remaining
-            if set(by_id[step_id].depends_on) <= completed
-        )
+        ready = [
+            step.id
+            for step in task.steps
+            if (
+                step.id in remaining
+                and set(step.depends_on) <= completed
+            )
+        ]
         if not ready:
             raise RuntimeError("step dependency graph cannot make progress")
         for step_id in ready:
