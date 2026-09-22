@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import json
+import time
 
 from .config import Config, RepoConfig
 from .evaluation import EvaluationReport, render_summary, run_evaluators
-from .executor import DirectExecutor
+from .executor import ExecutionLost, build_executor
 from .gitops import GitRepo
+from .resource import ResourceManager
 from .state import StateDB
 from .task import StepSpec, TaskSpec
 from .worker import WorkResult, _run_tests
@@ -36,6 +39,70 @@ def _topological_steps(task: TaskSpec) -> list[StepSpec]:
     return ordered
 
 
+def _attempt_dir(
+    cfg: Config,
+    repo_id: str,
+    task_id: str,
+    step_id: str,
+    attempt: int,
+) -> Path:
+    return (
+        cfg.controller.workspace_root
+        / "artifacts"
+        / repo_id
+        / task_id
+        / step_id
+        / f"attempt-{attempt}"
+    )
+
+
+def _write_attempt_start(
+    root: Path,
+    task: TaskSpec,
+    step: StepSpec,
+    attempt: int,
+    unit_name: str | None,
+) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "task_id": task.id,
+        "task_hash": task.spec_hash,
+        "step_id": step.id,
+        "attempt": attempt,
+        "argv": list(step.argv),
+        "cwd": step.cwd,
+        "profile": step.profile,
+        "resource_group": step.resource_group,
+        "idempotent": step.idempotent,
+        "unit_name": unit_name,
+        "started_at": _utcnow(),
+    }
+    (root / "plan.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (root / "status").write_text("running\n", encoding="utf-8")
+
+
+def _write_attempt_finish(root: Path, result, status: str) -> None:
+    (root / "status").write_text(status + "\n", encoding="utf-8")
+    (root / "rc").write_text(str(result.returncode) + "\n", encoding="utf-8")
+    payload = {
+        "status": status,
+        "returncode": result.returncode,
+        "timed_out": result.timed_out,
+        "result": result.result,
+        "unit_name": result.unit_name,
+        "started_at_epoch": result.started_at,
+        "finished_at_epoch": result.finished_at,
+        "log_path": str(result.log_path),
+    }
+    (root / "result.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
 def _write_summary(
     worktree: Path,
     task: TaskSpec,
@@ -58,6 +125,26 @@ def _write_summary(
     path.write_text(text, encoding="utf-8")
 
 
+def _terminal_step_failure(
+    state: StateDB,
+    repo_id: str,
+    task_id: str,
+    step: StepSpec,
+    exit_code: int | None,
+    error: str,
+) -> WorkResult:
+    state.mark_step_failed(
+        repo_id,
+        task_id,
+        step.id,
+        exit_code,
+        error,
+        status="needs_gpt",
+    )
+    state.mark_needs_gpt(repo_id, task_id, error)
+    return WorkResult(completed=False, error=error)
+
+
 def execute_plan_task(
     cfg: Config,
     repo_cfg: RepoConfig,
@@ -65,123 +152,239 @@ def execute_plan_task(
     task: TaskSpec,
     state: StateDB,
     attempts_before: int,
+    resources: ResourceManager,
 ) -> WorkResult:
-    attempt = state.mark_running(repo_cfg.id, task.id)
+    task_row = state.get_task(repo_cfg.id, task.id)
+    if task_row.status == "running":
+        attempt = max(1, task_row.attempts)
+    else:
+        attempt = state.mark_running(repo_cfg.id, task.id)
+
     base_branch = task.base_branch or repo_cfg.branch
     run_root = cfg.controller.workspace_root / "runs" / repo_cfg.id
-    artifact_root = cfg.controller.workspace_root / "artifacts" / repo_cfg.id / task.id
     branch = task.result_branch
     worktree: Path | None = None
     evaluation_report: EvaluationReport | None = None
+    executor = build_executor(cfg.execution)
 
     try:
         worktree = repo.prepare_task_worktree(task.id, branch, base_branch, run_root)
-        executor = DirectExecutor()
         ordered = _topological_steps(task)
 
         for step in ordered:
+            try:
+                profile = cfg.profile(step.profile)
+            except KeyError:
+                error = f"step {step.id} references unknown runtime profile {step.profile!r}"
+                state.mark_needs_gpt(repo_cfg.id, task.id, error)
+                return WorkResult(completed=False, error=error, branch=branch)
+
             row = state.get_step(repo_cfg.id, task.id, step.id)
             if row.status == "succeeded":
+                if row.unit_name:
+                    executor.cleanup(row.unit_name)
                 continue
-            if row.status == "running":
-                if not step.idempotent:
-                    error = (
-                        f"step {step.id} was running when controller restarted and is not idempotent"
-                    )
-                    state.mark_step_failed(
-                        repo_cfg.id,
-                        task.id,
-                        step.id,
-                        row.exit_code,
-                        error,
-                        status="needs_gpt",
-                    )
-                    state.mark_needs_gpt(repo_cfg.id, task.id, error)
-                    return WorkResult(completed=False, error=error, branch=branch)
-                state.mark_step_pending(
-                    repo_cfg.id,
-                    task.id,
-                    step.id,
-                    "controller restarted; direct backend cannot reattach, safe retry allowed",
-                )
-                row = state.get_step(repo_cfg.id, task.id, step.id)
+            if row.status in {"needs_gpt", "failed"} and row.attempts >= step.max_attempts:
+                error = row.last_error or f"step {step.id} previously failed"
+                state.mark_needs_gpt(repo_cfg.id, task.id, error)
+                return WorkResult(completed=False, error=error, branch=branch)
 
             for dep in step.depends_on:
                 dep_row = state.get_step(repo_cfg.id, task.id, dep)
                 if dep_row.status != "succeeded":
-                    raise RuntimeError(
-                        f"step {step.id} blocked because dependency {dep} is {dep_row.status}"
+                    error = (
+                        f"step {step.id} blocked because dependency {dep} "
+                        f"is {dep_row.status}"
                     )
+                    state.mark_needs_gpt(repo_cfg.id, task.id, error)
+                    return WorkResult(completed=False, error=error, branch=branch)
 
             while True:
                 row = state.get_step(repo_cfg.id, task.id, step.id)
-                if row.attempts >= step.max_attempts:
-                    raise RuntimeError(
-                        f"step {step.id} exhausted max_attempts={step.max_attempts}"
+                resume = row.status == "running"
+
+                if resume:
+                    if not executor.supports_reattach or not row.unit_name:
+                        if step.idempotent and row.attempts < step.max_attempts:
+                            state.mark_step_pending(
+                                repo_cfg.id,
+                                task.id,
+                                step.id,
+                                "execution handle lost; safe retry permitted",
+                            )
+                            continue
+                        error = (
+                            f"step {step.id} execution handle was lost and "
+                            f"the step is not safely retryable"
+                        )
+                        result = _terminal_step_failure(
+                            state,
+                            repo_cfg.id,
+                            task.id,
+                            step,
+                            row.exit_code,
+                            error,
+                        )
+                        return WorkResult(
+                            completed=result.completed,
+                            error=result.error,
+                            branch=branch,
+                        )
+                    step_attempt = row.attempts
+                    unit_name = row.unit_name
+                else:
+                    if row.attempts >= step.max_attempts:
+                        error = (
+                            f"step {step.id} exhausted max_attempts="
+                            f"{step.max_attempts}"
+                        )
+                        result = _terminal_step_failure(
+                            state,
+                            repo_cfg.id,
+                            task.id,
+                            step,
+                            row.exit_code,
+                            error,
+                        )
+                        return WorkResult(
+                            completed=result.completed,
+                            error=result.error,
+                            branch=branch,
+                        )
+                    step_attempt = row.attempts + 1
+                    unit_name = executor.make_unit_name(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        step_attempt,
                     )
-                step_attempt = state.mark_step_running(
-                    repo_cfg.id, task.id, step.id
+                    state.mark_step_running(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        unit_name,
+                    )
+
+                attempt_root = _attempt_dir(
+                    cfg,
+                    repo_cfg.id,
+                    task.id,
+                    step.id,
+                    step_attempt,
                 )
-                log_path = (
-                    artifact_root
-                    / step.id
-                    / f"attempt-{step_attempt}"
-                    / "stdout.log"
-                )
+                if not resume:
+                    _write_attempt_start(
+                        attempt_root,
+                        task,
+                        step,
+                        step_attempt,
+                        unit_name,
+                    )
+
                 timeout_minutes = (
                     step.timeout_minutes
                     or task.timeout_minutes
                     or cfg.agent.timeout_minutes
                 )
-                result = executor.run(
-                    worktree=worktree,
-                    step=step,
-                    timeout_seconds=timeout_minutes * 60,
-                    log_path=log_path,
-                    env_extra={
-                        "SALAMANDA_REPO_ID": repo_cfg.id,
-                        "SALAMANDA_TASK_ID": task.id,
-                        "SALAMANDA_STEP_ID": step.id,
-                        "SALAMANDA_STEP_ATTEMPT": str(step_attempt),
-                    },
-                )
-                if result.returncode == 0 and not result.timed_out:
-                    state.mark_step_succeeded(
-                        repo_cfg.id, task.id, step.id, result.returncode
+                try:
+                    with resources.acquire(step.resource_group):
+                        execution = executor.run_or_resume(
+                            worktree=worktree,
+                            step=step,
+                            timeout_seconds=timeout_minutes * 60,
+                            log_path=attempt_root / "stdout.log",
+                            env_extra={
+                                "SALAMANDA_REPO_ID": repo_cfg.id,
+                                "SALAMANDA_TASK_ID": task.id,
+                                "SALAMANDA_STEP_ID": step.id,
+                                "SALAMANDA_STEP_ATTEMPT": str(step_attempt),
+                            },
+                            profile=profile,
+                            unit_name=unit_name,
+                            resume=resume,
+                        )
+                except ExecutionLost as exc:
+                    if step.idempotent and row.attempts < step.max_attempts:
+                        state.mark_step_pending(
+                            repo_cfg.id,
+                            task.id,
+                            step.id,
+                            str(exc),
+                        )
+                        continue
+                    error = str(exc)
+                    result = _terminal_step_failure(
+                        state,
+                        repo_cfg.id,
+                        task.id,
+                        step,
+                        row.exit_code,
+                        error,
                     )
+                    return WorkResult(
+                        completed=result.completed,
+                        error=result.error,
+                        branch=branch,
+                    )
+
+                successful = (
+                    execution.returncode == 0
+                    and not execution.timed_out
+                    and execution.result in {None, "success"}
+                )
+                if successful:
+                    # Persist success before deleting the systemd evidence.
+                    state.mark_step_succeeded(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        execution.returncode,
+                    )
+                    _write_attempt_finish(attempt_root, execution, "succeeded")
+                    executor.cleanup(execution.unit_name)
                     break
 
                 error = (
-                    f"step {step.id} exited {result.returncode}"
-                    f"{' after timeout' if result.timed_out else ''}\n"
-                    f"{result.output_tail[-12000:]}"
+                    f"step {step.id} exited {execution.returncode}"
+                    f"{' after timeout' if execution.timed_out else ''}"
+                    f" result={execution.result}\n"
+                    f"{execution.output_tail[-12000:]}"
                 )
                 state.mark_step_failed(
                     repo_cfg.id,
                     task.id,
                     step.id,
-                    result.returncode,
+                    execution.returncode,
                     error,
                 )
+                _write_attempt_finish(attempt_root, execution, "failed")
+                executor.cleanup(execution.unit_name)
+
                 latest = state.get_step(repo_cfg.id, task.id, step.id)
-                can_retry = step.idempotent and latest.attempts < step.max_attempts
-                if can_retry:
+                if step.idempotent and latest.attempts < step.max_attempts:
+                    if step.retry_delay_seconds:
+                        time.sleep(step.retry_delay_seconds)
                     state.mark_step_pending(
-                        repo_cfg.id, task.id, step.id, error
-                    )
-                    continue
-                if not step.idempotent and latest.attempts < step.max_attempts:
-                    state.mark_step_failed(
                         repo_cfg.id,
                         task.id,
                         step.id,
-                        result.returncode,
                         error,
-                        status="needs_gpt",
                     )
-                    state.mark_needs_gpt(repo_cfg.id, task.id, error)
-                    return WorkResult(completed=False, error=error, branch=branch)
-                raise RuntimeError(error)
+                    continue
+
+                result = _terminal_step_failure(
+                    state,
+                    repo_cfg.id,
+                    task.id,
+                    step,
+                    execution.returncode,
+                    error,
+                )
+                return WorkResult(
+                    completed=result.completed,
+                    error=result.error,
+                    branch=branch,
+                )
 
         changed = repo.changed_paths(worktree)
         bad = repo.validate_paths(changed, task.allowed_paths)
@@ -218,6 +421,7 @@ def execute_plan_task(
                 "step_id": row.step_id,
                 "status": row.status,
                 "attempts": row.attempts,
+                "unit_name": row.unit_name,
                 "exit_code": row.exit_code,
                 "last_error": row.last_error,
             }
@@ -229,6 +433,7 @@ def execute_plan_task(
             "task_hash": task.spec_hash,
             "repo_id": repo_cfg.id,
             "execution_mode": "steps",
+            "execution_backend": cfg.execution.backend,
             "status": result_status,
             "attempt": attempt,
             "completed_at": _utcnow(),
@@ -260,16 +465,8 @@ def execute_plan_task(
         return WorkResult(completed=True, branch=branch, commit=commit)
 
     except Exception as exc:
+        # Deterministic step plans do not blindly retry whole tasks. A failed
+        # verifier/preflight needs GPT to inspect evidence and issue a new task.
         error = f"{type(exc).__name__}: {exc}"
-        row = state.get_task(repo_cfg.id, task.id)
-        if row.status != "needs_gpt":
-            delays = cfg.controller.retry_backoff_seconds
-            retry_after = None
-            if attempt < cfg.controller.max_attempts:
-                retry_after = (
-                    delays[min(attempt - 1, len(delays) - 1)]
-                    if delays
-                    else 300
-                )
-            state.mark_failed(repo_cfg.id, task.id, error, retry_after)
+        state.mark_needs_gpt(repo_cfg.id, task.id, error)
         return WorkResult(completed=False, error=error, branch=branch)
