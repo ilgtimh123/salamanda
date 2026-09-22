@@ -419,6 +419,70 @@ class IntegrationTests(unittest.TestCase):
             finally:
                 state.close()
 
+    def test_full_resource_group_defers_without_fake_running_step(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "cpu-job"
+                argv = [{json.dumps(sys.executable)}, "-c", "print('must not start yet')"]
+                resource_group = "cpu-heavy"
+                idempotent = true
+                max_attempts = 1
+                +++
+                Wait until the resource group has capacity.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 1
+
+                    [execution]
+                    backend = "direct"
+
+                    [execution.resource_groups]
+                    default = 1
+                    cpu-heavy = 1
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            controller = Controller(load_config(config))
+            controller.resources.reserve("cpu-heavy", "external-owner")
+            controller.run_once()
+
+            from salamanda.state import StateDB
+
+            state = StateDB(workspace / "state.sqlite3")
+            try:
+                task_row = state.get_task("demo", "TEST-001")
+                step_row = state.get_step("demo", "TEST-001", "cpu-job")
+                self.assertEqual(task_row.status, "running")
+                self.assertGreater(task_row.next_retry_at, 0)
+                self.assertEqual(step_row.status, "pending")
+                self.assertEqual(step_row.attempts, 0)
+                self.assertIsNone(step_row.unit_name)
+            finally:
+                state.close()
+
     def test_retry_delay_defers_second_attempt_without_blocking_run_once(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
