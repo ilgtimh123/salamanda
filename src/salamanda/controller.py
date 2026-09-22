@@ -30,6 +30,9 @@ class Controller:
         (root / "repos").mkdir(parents=True, exist_ok=True)
         (root / "runs").mkdir(parents=True, exist_ok=True)
         self.state = StateDB(root / "state.sqlite3")
+        recovered = self.state.recover_running()
+        if recovered:
+            log.warning("recovered %d task(s) left running by a previous controller process", recovered)
         self.pool = ThreadPoolExecutor(max_workers=cfg.controller.max_parallel_tasks, thread_name_prefix="salamanda-worker")
         self.active: dict[tuple[str, str], Future] = {}
         self.active_repos: set[str] = set()
