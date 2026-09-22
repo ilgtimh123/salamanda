@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import json
-import time
 
 from .config import Config, RepoConfig
 from .evaluation import EvaluationReport, render_summary, run_evaluators
@@ -899,14 +898,30 @@ def execute_plan_task(
                     step.idempotent
                     and latest.attempts < step.max_attempts
                 ):
-                    if step.retry_delay_seconds:
-                        time.sleep(step.retry_delay_seconds)
                     state.mark_step_pending(
                         repo_cfg.id,
                         task.id,
                         step.id,
                         error,
                     )
+                    if step.retry_delay_seconds:
+                        state.defer_running_plan(
+                            repo_cfg.id,
+                            task.id,
+                            step.retry_delay_seconds,
+                            (
+                                f"step {step.id} scheduled retry after "
+                                f"{step.retry_delay_seconds}s"
+                            ),
+                        )
+                        return WorkResult(
+                            completed=False,
+                            error=(
+                                f"step {step.id} retry deferred for "
+                                f"{step.retry_delay_seconds}s"
+                            ),
+                            branch=branch,
+                        )
                     continue
 
                 state.mark_step_failed(
