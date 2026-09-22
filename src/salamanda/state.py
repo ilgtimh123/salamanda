@@ -12,6 +12,7 @@ class TaskRow:
     repo_id: str
     task_id: str
     spec_hash: str
+    source_sha: str | None
     status: str
     priority: int
     attempts: int
@@ -59,6 +60,7 @@ class StateDB:
                     repo_id TEXT NOT NULL,
                     task_id TEXT NOT NULL,
                     spec_hash TEXT NOT NULL,
+                    source_sha TEXT,
                     status TEXT NOT NULL,
                     priority INTEGER NOT NULL DEFAULT 50,
                     attempts INTEGER NOT NULL DEFAULT 0,
@@ -93,6 +95,10 @@ class StateDB:
             if "priority" not in columns:
                 self._conn.execute(
                     "ALTER TABLE task_state ADD COLUMN priority INTEGER NOT NULL DEFAULT 50"
+                )
+            if "source_sha" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE task_state ADD COLUMN source_sha TEXT"
                 )
 
     def close(self) -> None:
@@ -151,6 +157,7 @@ class StateDB:
         spec_hash: str,
         branch: str,
         priority: int = 50,
+        source_sha: str | None = None,
     ) -> TaskRow:
         now = time.time()
         with self._lock, self._conn:
@@ -161,12 +168,20 @@ class StateDB:
                 self._conn.execute(
                     """
                     INSERT INTO task_state(
-                        repo_id,task_id,spec_hash,status,priority,attempts,
+                        repo_id,task_id,spec_hash,source_sha,status,priority,attempts,
                         next_retry_at,branch,last_error,updated_at
                     )
-                    VALUES(?,?,?,'pending',?,0,0,?,NULL,?)
+                    VALUES(?,?,?,?,'pending',?,0,0,?,NULL,?)
                     """,
-                    (repo_id, task_id, spec_hash, int(priority), branch, now),
+                    (
+                        repo_id,
+                        task_id,
+                        spec_hash,
+                        source_sha,
+                        int(priority),
+                        branch,
+                        now,
+                    ),
                 )
             elif row["spec_hash"] != spec_hash:
                 conflict = (
@@ -195,6 +210,15 @@ class StateDB:
                         """,
                         (conflict, now, repo_id, task_id),
                     )
+            elif row["spec_hash"] == spec_hash and row["source_sha"] is None and source_sha:
+                self._conn.execute(
+                    """
+                    UPDATE task_state
+                    SET source_sha=?,updated_at=?
+                    WHERE repo_id=? AND task_id=?
+                    """,
+                    (source_sha, now, repo_id, task_id),
+                )
             return self.get_task(repo_id, task_id)
 
     def sync_steps(self, repo_id: str, task_id: str, step_ids: tuple[str, ...]) -> None:
@@ -258,7 +282,7 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT repo_id,task_id,spec_hash,status,priority,attempts,
+                SELECT repo_id,task_id,spec_hash,source_sha,status,priority,attempts,
                        next_retry_at,branch,last_error
                 FROM task_state
                 WHERE status IN ('pending','retry') AND attempts < ? AND next_retry_at <= ?
@@ -272,7 +296,7 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.priority,t.attempts,
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.status,t.priority,t.attempts,
                        t.next_retry_at,t.branch,t.last_error
                 FROM task_state t
                 WHERE t.status='running'
@@ -289,7 +313,7 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.priority,t.attempts,
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.status,t.priority,t.attempts,
                        t.next_retry_at,t.branch,t.last_error
                 FROM task_state t
                 WHERE t.status IN ('running','publish_pending')
@@ -307,7 +331,7 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.priority,t.attempts,
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.status,t.priority,t.attempts,
                        t.next_retry_at,t.branch,t.last_error
                 FROM task_state t
                 WHERE t.status IN ('running','publish_pending')
