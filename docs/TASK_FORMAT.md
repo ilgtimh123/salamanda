@@ -196,7 +196,7 @@ Examples:
 - changed path outside allowed scope;
 - validation failure;
 - evaluator failure;
-- publication retry exhaustion.
+- missing/corrupt local publication evidence.
 
 Raw stdout remains local by default.
 
@@ -231,7 +231,7 @@ After evaluation, Salamanda stages a durable local outbox record and moves the t
 
 If GitHub is unavailable, it retries **publication only**.
 
-It never reruns an already-completed step merely because a Git push failed.
+It never reruns an already-completed step merely because a Git push failed. If delivery keeps failing, retry cadence is reduced rather than stopping result delivery.
 
 ## Large artifacts
 
