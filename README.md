@@ -107,6 +107,12 @@ Implement the metadata fallback completely.
 
 After discovery, Salamanda creates/reuses the task worktree and branch, invokes the agent, validates changed paths, runs tests, writes `.agent/results/TELEHUB-20260922-001.json`, commits, and pushes the branch immediately.
 
+## Deterministic evaluation
+
+Salamanda can now verify task-defined evidence after execution instead of equating a successful process exit with a successful task. Task front matter may include `[[evaluators]]` for JSON values, files, file sizes, CSV row counts, regex evidence, glob counts, and SHA-256 checks.
+
+Required evidence that cannot be verified is `UNKNOWN` and blocks completion; warning-only checks can produce `completed_with_warnings`. Results are written both as schema-2 JSON and a compact Markdown summary for GPT review. See [`docs/EVALUATION.md`](docs/EVALUATION.md).
+
 ## Five-chat rule
 
 See [`docs/CHATGPT_5_REPO_RULE.md`](docs/CHATGPT_5_REPO_RULE.md). The core rule is **one chat = one repo slot; Git = durable state**. When a chat becomes too long, write a repo handoff and continue in a fresh chat instead of relying on old conversation context.
