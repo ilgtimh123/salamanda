@@ -333,5 +333,102 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(payload["out_of_scope_paths"], ["forbidden.txt"])
 
 
+    def test_exit_code_branch_runs_only_matching_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe = "raise SystemExit(10)"
+            write_zero = (
+                "from pathlib import Path; "
+                "p=Path('src/zero.txt'); p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_text('wrong')"
+            )
+            write_ten = (
+                "from pathlib import Path; "
+                "p=Path('src/ten.txt'); p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_text('right')"
+            )
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "probe"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(probe)}]
+                success_exit_codes = [0, 10]
+                idempotent = true
+                max_attempts = 1
+
+                [[steps]]
+                id = "zero-branch"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(write_zero)}]
+                depends_on = ["probe"]
+                when = {{ step = "probe", exit_codes = [0] }}
+                idempotent = true
+                max_attempts = 1
+
+                [[steps]]
+                id = "ten-branch"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(write_ten)}]
+                depends_on = ["probe"]
+                when = {{ step = "probe", exit_codes = [10] }}
+                idempotent = true
+                max_attempts = 1
+
+                [[evaluators]]
+                id = "ten-result"
+                type = "file_exists"
+                severity = "error"
+                path = "src/ten.txt"
+                +++
+                Follow the predeclared exit-code decision tree.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 1
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            Controller(load_config(config)).run_once()
+
+            verify = root / "verify-branch"
+            git("clone", "--branch", "agent/TEST-001", str(remote), str(verify))
+            self.assertFalse((verify / "src" / "zero.txt").exists())
+            self.assertEqual(
+                (verify / "src" / "ten.txt").read_text(),
+                "right",
+            )
+            payload = json.loads(
+                (verify / ".agent" / "results" / "TEST-001.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(payload["status"], "completed")
+            by_id = {step["step_id"]: step for step in payload["steps"]}
+            self.assertEqual(by_id["probe"]["exit_code"], 10)
+            self.assertEqual(by_id["zero-branch"]["status"], "skipped")
+            self.assertEqual(by_id["ten-branch"]["status"], "succeeded")
+
+
 if __name__ == "__main__":
     unittest.main()
