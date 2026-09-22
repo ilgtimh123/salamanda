@@ -428,6 +428,14 @@ def execute_plan_task(
                     f"step {step.id} preflight failed: "
                     f"{type(exc).__name__}: {exc}"
                 )
+                state.mark_step_failed(
+                    repo_cfg.id,
+                    task.id,
+                    step.id,
+                    None,
+                    error,
+                    status="needs_gpt",
+                )
                 changed = repo.changed_paths(worktree)
                 bad = repo.validate_paths(changed, task.allowed_paths)
                 _terminal_failure(
@@ -499,6 +507,14 @@ def execute_plan_task(
                     error = (
                         f"step {step.id} blocked because dependency "
                         f"{dep} is {dep_row.status}"
+                    )
+                    state.mark_step_failed(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        None,
+                        error,
+                        status="needs_gpt",
                     )
                     _terminal_failure(
                         cfg=cfg,
