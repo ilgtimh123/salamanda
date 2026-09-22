@@ -3,11 +3,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 import re
 import tomllib
 
 
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
+EVALUATOR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+@dataclass(frozen=True)
+class EvaluatorSpec:
+    id: str
+    type: str
+    severity: str
+    config: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -20,6 +30,7 @@ class TaskSpec:
     result_branch: str
     allowed_paths: tuple[str, ...]
     test_commands: tuple[str, ...]
+    evaluators: tuple[EvaluatorSpec, ...]
     commit_message: str
     body: str
     source_path: Path
@@ -28,6 +39,51 @@ class TaskSpec:
     @property
     def is_pending(self) -> bool:
         return self.status.lower() in {"pending", "queued", "ready"}
+
+
+def _parse_evaluators(path: Path, raw: Any) -> tuple[EvaluatorSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: evaluators must be an array of TOML tables")
+
+    items: list[EvaluatorSpec] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"{path}: evaluators[{i}] must be a table")
+
+        evaluator_id = str(item.get("id", "")).strip()
+        if not EVALUATOR_ID_RE.match(evaluator_id):
+            raise ValueError(f"{path}: invalid evaluator id {evaluator_id!r}")
+        if evaluator_id in seen:
+            raise ValueError(f"{path}: duplicate evaluator id {evaluator_id!r}")
+        seen.add(evaluator_id)
+
+        evaluator_type = str(item.get("type", "")).strip()
+        if not evaluator_type:
+            raise ValueError(f"{path}: evaluator {evaluator_id!r} missing type")
+
+        severity = str(item.get("severity", "error")).strip().lower()
+        if severity not in {"error", "warning"}:
+            raise ValueError(
+                f"{path}: evaluator {evaluator_id!r} severity must be 'error' or 'warning'"
+            )
+
+        config = {
+            str(key): value
+            for key, value in item.items()
+            if key not in {"id", "type", "severity"}
+        }
+        items.append(
+            EvaluatorSpec(
+                id=evaluator_id,
+                type=evaluator_type,
+                severity=severity,
+                config=config,
+            )
+        )
+    return tuple(items)
 
 
 def parse_task(path: str | Path) -> TaskSpec:
@@ -60,6 +116,7 @@ def parse_task(path: str | Path) -> TaskSpec:
     result_branch = str(meta.get("result_branch", f"agent/{task_id}"))
     allowed_paths = tuple(str(x) for x in meta.get("allowed_paths", ["**"]))
     test_commands = tuple(str(x) for x in meta.get("test_commands", []))
+    evaluators = _parse_evaluators(path, meta.get("evaluators"))
     commit_message = str(meta.get("commit_message", f"agent({task_id}): complete task"))
 
     if not allowed_paths:
@@ -79,6 +136,7 @@ def parse_task(path: str | Path) -> TaskSpec:
         result_branch=result_branch,
         allowed_paths=allowed_paths,
         test_commands=test_commands,
+        evaluators=evaluators,
         commit_message=commit_message,
         body=body,
         source_path=path,
