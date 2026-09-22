@@ -90,15 +90,14 @@ def preflight_step(
 ) -> dict[str, str]:
     """Validate local execution inputs without running the task."""
     cwd = _safe_cwd(worktree, step.cwd)
-    if profile.env_file is not None:
-        # Parse now so malformed secret files fail before a long job starts.
-        _read_env_file(profile.env_file)
+    env_file_values = _read_env_file(profile.env_file)
 
     base_env = dict(os.environ)
     if profile.path_prepend:
         current = base_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
         base_env["PATH"] = os.pathsep.join((*profile.path_prepend, current))
     base_env.update(dict(profile.environment))
+    base_env.update(env_file_values)
 
     executable = step.argv[0]
     if os.path.isabs(executable):
