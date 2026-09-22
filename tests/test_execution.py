@@ -177,6 +177,13 @@ class ExecutionTests(unittest.TestCase):
         )
         manager = ResourceManager(cfg)
         self.assertEqual(manager.snapshot(), {})
+        self.assertTrue(manager.try_acquire("cpu-heavy", "owner-1"))
+        self.assertFalse(manager.try_acquire("cpu-heavy", "owner-2"))
+        self.assertEqual(manager.snapshot(), {"cpu-heavy": 1})
+        manager.release("cpu-heavy", "owner-1")
+        self.assertTrue(manager.try_acquire("cpu-heavy", "owner-2"))
+        manager.release("cpu-heavy", "owner-2")
+        self.assertEqual(manager.snapshot(), {})
 
     def test_resource_manager_can_restore_existing_owner(self):
         cfg = ExecutionConfig(
