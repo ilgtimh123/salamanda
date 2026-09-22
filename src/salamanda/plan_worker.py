@@ -618,7 +618,16 @@ def execute_plan_task(
                     or cfg.agent.timeout_minutes
                 )
                 try:
-                    with resources.acquire(step.resource_group):
+                    resource_owner = resources.owner(
+                        repo_cfg.id,
+                        task.id,
+                        step.id,
+                        step_attempt,
+                    )
+                    with resources.acquire(
+                        step.resource_group,
+                        resource_owner,
+                    ):
                         execution = executor.run_or_resume(
                             worktree=worktree,
                             step=step,
