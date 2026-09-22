@@ -19,14 +19,19 @@ def _read_env_file(path: str | None) -> dict[str, str]:
     if not file.is_file():
         raise FileNotFoundError(f"runtime profile env_file not found: {file}")
     values: dict[str, str] = {}
-    for raw in file.read_text(encoding="utf-8").splitlines():
+    for line_number, raw in enumerate(
+        file.read_text(encoding="utf-8").splitlines(),
+        start=1,
+    ):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
             line = line[7:].lstrip()
         if "=" not in line:
-            raise ValueError(f"invalid env_file line in {file}: {raw!r}")
+            raise ValueError(
+                f"invalid env_file syntax in {file} at line {line_number}"
+            )
         key, value = line.split("=", 1)
         values[key.strip()] = value
     return values
