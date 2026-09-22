@@ -231,7 +231,7 @@ SQLite terminal state
 
 A Git failure retries only publication.
 
-The outbox has a persistent publish-attempt counter and remains available after retry exhaustion.
+The outbox has a persistent publish-attempt counter. After the normal retry budget, delivery continues at a slower cadence rather than converting an undelivered result into an invisible terminal state.
 
 ## Logs and evidence
 
