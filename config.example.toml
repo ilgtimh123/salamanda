@@ -1,0 +1,48 @@
+[controller]
+workspace_root = "~/.local/share/salamanda"
+poll_seconds = 300
+# 0 = automatically spread repositories evenly across the polling period.
+# With 5 repos and poll_seconds=300 this becomes ~60 seconds between repo scans.
+stagger_seconds = 0
+max_parallel_tasks = 2
+max_attempts = 3
+retry_backoff_seconds = [300, 600, 900, 1200, 1800]
+scan_tick_seconds = 1.0
+git_fetch_timeout_seconds = 120
+allow_task_test_commands = true
+allowed_test_prefixes = [
+  "python ", "python3 ", "pytest", "npm test", "npm run ",
+  "pnpm ", "yarn ", "go test", "cargo test", "make test", "make check"
+]
+
+[agent]
+command = ["python3", "-m", "salamanda.local_agent"]
+timeout_minutes = 60
+# Built-in local agent defaults: Ollama http://127.0.0.1:11434, model qwen3:8b.
+# Override with SALAMANDA_OLLAMA_URL / SALAMANDA_OLLAMA_MODEL.
+max_output_bytes = 2000000
+
+[[repos]]
+id = "telehub"
+url = "https://github.com/nguyen1234asdasd/telehub.git"
+branch = "main"
+
+[[repos]]
+id = "AI-comment"
+url = "https://github.com/nguyen1234asdasd/AI-comment.git"
+branch = "main"
+
+[[repos]]
+id = "training"
+url = "https://github.com/nguyen1234asdasd/training.git"
+branch = "main"
+
+[[repos]]
+id = "aff"
+url = "https://github.com/nguyen1234asdasd/aff.git"
+branch = "main"
+
+[[repos]]
+id = "AI-dance"
+url = "https://github.com/nguyen1234asdasd/AI-dance.git"
+branch = "main"
