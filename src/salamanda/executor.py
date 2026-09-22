@@ -90,6 +90,9 @@ class DirectExecutor:
     ) -> None:
         return None
 
+    def cleanup(self, unit_name: str | None) -> None:
+        return None
+
     def run_or_resume(
         self,
         *,
@@ -240,7 +243,9 @@ class SystemdUserExecutor:
             return True
         return active == "active" and sub == "exited" and main_pid in {"", "0"}
 
-    def _cleanup(self, unit_name: str) -> None:
+    def cleanup(self, unit_name: str | None) -> None:
+        if not unit_name:
+            return
         self._run(["systemctl", "--user", "stop", unit_name], timeout=30)
         self._run(["systemctl", "--user", "reset-failed", unit_name], timeout=30)
 
@@ -328,7 +333,7 @@ class SystemdUserExecutor:
         timed_out = result_name == "timeout"
         output = self._journal_tail(unit_name)
         log_path.write_text(output, encoding="utf-8")
-        execution = ExecutionResult(
+        return ExecutionResult(
             returncode=returncode,
             timed_out=timed_out,
             started_at=started_at,
@@ -338,8 +343,6 @@ class SystemdUserExecutor:
             unit_name=unit_name,
             result=result_name,
         )
-        self._cleanup(unit_name)
-        return execution
 
 
 def build_executor(config: ExecutionConfig):
