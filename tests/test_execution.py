@@ -11,6 +11,7 @@ from salamanda.config import ExecutionConfig, RuntimeProfile
 from salamanda.executor import SystemdUserExecutor, build_environment
 from salamanda.resource import ResourceManager
 from salamanda.task import StepSpec
+from salamanda.task import StepSpec
 
 
 class ExecutionTests(unittest.TestCase):
@@ -195,6 +196,75 @@ class ExecutionTests(unittest.TestCase):
         with manager.acquire("cpu-heavy", "owner-1"):
             self.assertEqual(manager.snapshot(), {"cpu-heavy": 1})
         self.assertEqual(manager.snapshot(), {})
+
+    @unittest.skipUnless(
+        sys.platform.startswith("linux")
+        and shutil.which("systemd-run")
+        and shutil.which("systemctl"),
+        "systemd user services require Linux systemd",
+    )
+    def test_systemd_user_backend_executes_real_transient_step(self):
+        probe = SystemdUserExecutor._run(
+            ["systemctl", "--user", "is-system-running"],
+            timeout=10,
+        )
+        if probe.returncode not in {0, 1}:
+            self.skipTest("systemd user manager unavailable")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worktree = root / "worktree"
+            worktree.mkdir()
+            artifacts = root / "artifacts"
+            output = worktree / "result.txt"
+            code = (
+                "from pathlib import Path; "
+                "Path('result.txt').write_text('systemd-ok\\n')"
+            )
+            step = StepSpec(
+                id="systemd-real",
+                argv=(sys.executable, "-c", code),
+                cwd=".",
+                depends_on=(),
+                resource_group="default",
+                profile="default",
+                timeout_minutes=1,
+                idempotent=True,
+                max_attempts=1,
+                retry_delay_seconds=0,
+                success_exit_codes=(0,),
+            )
+            cfg = ExecutionConfig(
+                backend="systemd-user",
+                poll_seconds=0.1,
+                max_log_tail_bytes=100_000,
+            )
+            executor = SystemdUserExecutor(cfg)
+            unit = executor.make_unit_name(
+                "testrepo",
+                "SYSTEMD-INTEGRATION",
+                step.id,
+                1,
+            )
+            try:
+                result = executor.run_or_resume(
+                    worktree=worktree,
+                    step=step,
+                    timeout_seconds=30,
+                    log_path=artifacts / "stdout.log",
+                    env_extra={},
+                    profile=RuntimeProfile(name="default"),
+                    unit_name=unit,
+                    resume=False,
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertFalse(result.timed_out)
+                self.assertEqual(output.read_text(), "systemd-ok\n")
+                self.assertTrue(
+                    (artifacts / "runner-result.json").is_file()
+                )
+            finally:
+                executor.cleanup(unit)
 
     def test_recovered_resource_reservation_can_be_released(self):
         cfg = ExecutionConfig(
