@@ -789,8 +789,8 @@ def execute_plan_task(
                     f"step {step.id} exited {execution.returncode}"
                     f"{' after timeout' if execution.timed_out else ''}"
                     f" result={execution.result}; "
-                    f"success_exit_codes={list(step.success_exit_codes)}\n"
-                    f"{execution.output_tail[-12000:]}"
+                    f"success_exit_codes={list(step.success_exit_codes)}; "
+                    f"local_artifact={attempt_root}"
                 )
                 state.mark_step_failed(
                     repo_cfg.id,
@@ -880,10 +880,22 @@ def execute_plan_task(
             task,
             cfg,
         )
+        validation_dir = (
+            cfg.controller.workspace_root
+            / "artifacts"
+            / repo_cfg.id
+            / task.id
+            / "validation"
+        )
+        validation_dir.mkdir(parents=True, exist_ok=True)
+        (validation_dir / "stdout.log").write_text(
+            test_log,
+            encoding="utf-8",
+        )
         if not tests_ok:
             raise RuntimeError(
-                "validation failed\n"
-                + test_log[-16000:]
+                "validation commands failed; "
+                f"local_artifact={validation_dir}"
             )
 
         evaluation_report = run_evaluators(
