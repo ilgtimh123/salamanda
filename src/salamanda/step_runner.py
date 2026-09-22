@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import os
+import subprocess
 import sys
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _read_env_file(path: str | None) -> dict[str, str]:
@@ -26,10 +32,21 @@ def _read_env_file(path: str | None) -> dict[str, str]:
     return values
 
 
+def _atomic_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
-        raise SystemExit("usage: python -m salamanda.step_runner EXECUTION.json")
-    spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        raise SystemExit("usage: step_runner.py EXECUTION.json")
+    spec_path = Path(sys.argv[1]).resolve()
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
 
     worktree = Path(spec["worktree"]).resolve()
     relative = Path(spec.get("cwd", "."))
@@ -47,6 +64,7 @@ def main() -> int:
     ):
         raise ValueError("invalid argv")
 
+    result_path = Path(spec["result_path"]).resolve()
     env = os.environ.copy()
     profile = spec.get("profile") or {}
     prepend = profile.get("path_prepend") or []
@@ -54,13 +72,38 @@ def main() -> int:
         env["PATH"] = os.pathsep.join(
             [*prepend, env.get("PATH", "/usr/local/bin:/usr/bin:/bin")]
         )
-    env.update({str(k): str(v) for k, v in (profile.get("environment") or {}).items()})
+    env.update({
+        str(k): str(v)
+        for k, v in (profile.get("environment") or {}).items()
+    })
     env.update(_read_env_file(profile.get("env_file")))
-    env.update({str(k): str(v) for k, v in (spec.get("env_extra") or {}).items()})
+    env.update({
+        str(k): str(v)
+        for k, v in (spec.get("env_extra") or {}).items()
+    })
 
-    os.chdir(cwd)
-    os.execvpe(argv[0], argv, env)
-    return 127
+    started = _utcnow()
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    returncode = proc.wait()
+    finished = _utcnow()
+    _atomic_json(
+        result_path,
+        {
+            "schema": 1,
+            "argv": argv,
+            "started_at": started,
+            "finished_at": finished,
+            "returncode": returncode,
+        },
+    )
+    if returncode < 0:
+        return min(255, 128 + abs(returncode))
+    return min(255, returncode)
 
 
 if __name__ == "__main__":
