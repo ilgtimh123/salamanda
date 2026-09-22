@@ -198,5 +198,140 @@ class IntegrationTests(unittest.TestCase):
             )
 
 
+    def test_failed_step_publishes_needs_gpt_without_raw_stdout(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            failing = (
+                "print('SUPER_SECRET_TOKEN_123'); "
+                "raise SystemExit(7)"
+            )
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "fail"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(failing)}]
+                idempotent = false
+                max_attempts = 1
+                +++
+                Run the exact step and report evidence.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 1
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            Controller(load_config(config)).run_once()
+
+            verify = root / "verify-failure"
+            git("clone", "--branch", "agent/TEST-001", str(remote), str(verify))
+            payload = json.loads(
+                (verify / ".agent" / "results" / "TEST-001.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            summary = (
+                verify / ".agent" / "results" / "TEST-001.summary.md"
+            ).read_text(encoding="utf-8")
+            self.assertEqual(payload["status"], "needs_gpt")
+            self.assertIn("exited 7", payload["error"])
+            self.assertNotIn("SUPER_SECRET_TOKEN_123", json.dumps(payload))
+            self.assertNotIn("SUPER_SECRET_TOKEN_123", summary)
+
+            from salamanda.state import StateDB
+
+            state = StateDB(workspace / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    state.get_task("demo", "TEST-001").status,
+                    "needs_gpt",
+                )
+            finally:
+                state.close()
+
+    def test_out_of_scope_step_is_reset_before_failure_publication(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mutate = (
+                "from pathlib import Path; "
+                "Path('forbidden.txt').write_text('must-not-publish')"
+            )
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "mutate"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(mutate)}]
+                idempotent = true
+                max_attempts = 1
+                +++
+                This step intentionally violates scope for the test.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 1
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            Controller(load_config(config)).run_once()
+
+            verify = root / "verify-scope"
+            git("clone", "--branch", "agent/TEST-001", str(remote), str(verify))
+            self.assertFalse((verify / "forbidden.txt").exists())
+            payload = json.loads(
+                (verify / ".agent" / "results" / "TEST-001.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(payload["status"], "needs_gpt")
+            self.assertIn("forbidden.txt", payload["changed_paths"])
+            self.assertEqual(payload["out_of_scope_paths"], ["forbidden.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()
