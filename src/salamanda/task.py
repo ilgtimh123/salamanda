@@ -34,6 +34,7 @@ class StepSpec:
     idempotent: bool
     max_attempts: int
     retry_delay_seconds: int
+    success_exit_codes: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -209,6 +210,17 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
                 f"{path}: step {step_id!r} retry_delay_seconds must be 0..86400"
             )
 
+        exit_codes_raw = item.get("success_exit_codes", [0])
+        if (
+            not isinstance(exit_codes_raw, list)
+            or not exit_codes_raw
+            or not all(isinstance(code, int) for code in exit_codes_raw)
+        ):
+            raise ValueError(
+                f"{path}: step {step_id!r} success_exit_codes must be a non-empty integer array"
+            )
+        success_exit_codes = tuple(dict.fromkeys(int(code) for code in exit_codes_raw))
+
         items.append(
             StepSpec(
                 id=step_id,
@@ -221,6 +233,7 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
                 idempotent=bool(item.get("idempotent", False)),
                 max_attempts=max_attempts,
                 retry_delay_seconds=retry_delay_seconds,
+                success_exit_codes=success_exit_codes,
             )
         )
 
