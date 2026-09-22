@@ -279,6 +279,23 @@ class StateDB:
             ).fetchall()
             return [TaskRow(**dict(r)) for r in rows]
 
+    def list_plan_snapshots_needed(self) -> list[TaskRow]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.priority,t.attempts,
+                       t.next_retry_at,t.branch,t.last_error
+                FROM task_state t
+                WHERE t.status IN ('running','publish_pending')
+                  AND EXISTS (
+                      SELECT 1 FROM step_state s
+                      WHERE s.repo_id=t.repo_id AND s.task_id=t.task_id
+                  )
+                ORDER BY t.priority DESC, t.updated_at ASC
+                """
+            ).fetchall()
+            return [TaskRow(**dict(r)) for r in rows]
+
     def list_recoverable_plans(self) -> list[TaskRow]:
         now = time.time()
         with self._lock:
@@ -456,6 +473,32 @@ class StateDB:
                 WHERE repo_id=? AND task_id=? AND step_id=?
                 """,
                 (error, time.time(), repo_id, task_id, step_id),
+            )
+
+    def mark_step_skipped(
+        self,
+        repo_id: str,
+        task_id: str,
+        step_id: str,
+        reason: str,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE step_state
+                SET status='skipped',exit_code=NULL,last_error=?,
+                    finished_at=?,updated_at=?
+                WHERE repo_id=? AND task_id=? AND step_id=?
+                """,
+                (
+                    reason[-20000:],
+                    now,
+                    now,
+                    repo_id,
+                    task_id,
+                    step_id,
+                ),
             )
 
     def mark_step_succeeded(
