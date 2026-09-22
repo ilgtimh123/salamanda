@@ -10,6 +10,8 @@ import tomllib
 
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
 EVALUATOR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RESOURCE_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,18 @@ class EvaluatorSpec:
     type: str
     severity: str
     config: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class StepSpec:
+    id: str
+    argv: tuple[str, ...]
+    cwd: str
+    depends_on: tuple[str, ...]
+    resource_group: str
+    timeout_minutes: int | None
+    idempotent: bool
+    max_attempts: int
 
 
 @dataclass(frozen=True)
@@ -31,6 +45,7 @@ class TaskSpec:
     allowed_paths: tuple[str, ...]
     test_commands: tuple[str, ...]
     evaluators: tuple[EvaluatorSpec, ...]
+    steps: tuple[StepSpec, ...]
     commit_message: str
     body: str
     source_path: Path
@@ -39,6 +54,10 @@ class TaskSpec:
     @property
     def is_pending(self) -> bool:
         return self.status.lower() in {"pending", "queued", "ready"}
+
+    @property
+    def execution_mode(self) -> str:
+        return "steps" if self.steps else "legacy_agent"
 
 
 def _parse_evaluators(path: Path, raw: Any) -> tuple[EvaluatorSpec, ...]:
@@ -86,6 +105,116 @@ def _parse_evaluators(path: Path, raw: Any) -> tuple[EvaluatorSpec, ...]:
     return tuple(items)
 
 
+def _validate_relative_dir(path: Path, value: str, *, field: str) -> str:
+    candidate = Path(value)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError(f"{path}: {field} must be a safe relative path")
+    return value or "."
+
+
+def _validate_step_graph(path: Path, steps: tuple[StepSpec, ...]) -> None:
+    ids = {step.id for step in steps}
+    for step in steps:
+        missing = sorted(set(step.depends_on) - ids)
+        if missing:
+            raise ValueError(
+                f"{path}: step {step.id!r} has missing dependencies: {', '.join(missing)}"
+            )
+        if step.id in step.depends_on:
+            raise ValueError(f"{path}: step {step.id!r} cannot depend on itself")
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    by_id = {step.id: step for step in steps}
+
+    def visit(step_id: str) -> None:
+        if step_id in visited:
+            return
+        if step_id in visiting:
+            raise ValueError(f"{path}: cycle detected in step dependencies at {step_id!r}")
+        visiting.add(step_id)
+        for dep in by_id[step_id].depends_on:
+            visit(dep)
+        visiting.remove(step_id)
+        visited.add(step_id)
+
+    for step in steps:
+        visit(step.id)
+
+
+def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: steps must be an array of TOML tables")
+    if len(raw) > 128:
+        raise ValueError(f"{path}: at most 128 steps are allowed per task")
+
+    items: list[StepSpec] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"{path}: steps[{i}] must be a table")
+
+        step_id = str(item.get("id", "")).strip()
+        if not STEP_ID_RE.match(step_id):
+            raise ValueError(f"{path}: invalid step id {step_id!r}")
+        if step_id in seen:
+            raise ValueError(f"{path}: duplicate step id {step_id!r}")
+        seen.add(step_id)
+
+        argv_raw = item.get("argv")
+        if (
+            not isinstance(argv_raw, list)
+            or not argv_raw
+            or not all(isinstance(value, str) and value != "" for value in argv_raw)
+        ):
+            raise ValueError(f"{path}: step {step_id!r} argv must be a non-empty string array")
+        argv = tuple(argv_raw)
+        if "\x00" in "".join(argv):
+            raise ValueError(f"{path}: step {step_id!r} argv contains NUL")
+
+        cwd = _validate_relative_dir(
+            path,
+            str(item.get("cwd", ".")),
+            field=f"step {step_id!r} cwd",
+        )
+        deps_raw = item.get("depends_on", [])
+        if not isinstance(deps_raw, list) or not all(isinstance(x, str) for x in deps_raw):
+            raise ValueError(f"{path}: step {step_id!r} depends_on must be a string array")
+        depends_on = tuple(deps_raw)
+
+        resource_group = str(item.get("resource_group", "default")).strip()
+        if not RESOURCE_GROUP_RE.match(resource_group):
+            raise ValueError(f"{path}: invalid resource_group {resource_group!r}")
+
+        timeout = item.get("timeout_minutes")
+        timeout = int(timeout) if timeout is not None else None
+        if timeout is not None and timeout <= 0:
+            raise ValueError(f"{path}: step {step_id!r} timeout_minutes must be > 0")
+
+        max_attempts = int(item.get("max_attempts", 1))
+        if max_attempts < 1 or max_attempts > 20:
+            raise ValueError(f"{path}: step {step_id!r} max_attempts must be 1..20")
+
+        items.append(
+            StepSpec(
+                id=step_id,
+                argv=argv,
+                cwd=cwd,
+                depends_on=depends_on,
+                resource_group=resource_group,
+                timeout_minutes=timeout,
+                idempotent=bool(item.get("idempotent", False)),
+                max_attempts=max_attempts,
+            )
+        )
+
+    result = tuple(items)
+    _validate_step_graph(path, result)
+    return result
+
+
 def parse_task(path: str | Path) -> TaskSpec:
     path = Path(path)
     if path.stat().st_size > 512 * 1024:
@@ -117,6 +246,7 @@ def parse_task(path: str | Path) -> TaskSpec:
     allowed_paths = tuple(str(x) for x in meta.get("allowed_paths", ["**"]))
     test_commands = tuple(str(x) for x in meta.get("test_commands", []))
     evaluators = _parse_evaluators(path, meta.get("evaluators"))
+    steps = _parse_steps(path, meta.get("steps"))
     commit_message = str(meta.get("commit_message", f"agent({task_id}): complete task"))
 
     if not allowed_paths:
@@ -137,6 +267,7 @@ def parse_task(path: str | Path) -> TaskSpec:
         allowed_paths=allowed_paths,
         test_commands=test_commands,
         evaluators=evaluators,
+        steps=steps,
         commit_message=commit_message,
         body=body,
         source_path=path,
