@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -75,6 +76,60 @@ def build_environment(
     env.update(_read_env_file(profile.env_file))
     env.update(env_extra)
     return env
+
+
+def preflight_step(
+    worktree: Path,
+    step: StepSpec,
+    profile: RuntimeProfile,
+) -> dict[str, str]:
+    """Validate local execution inputs without running the task."""
+    cwd = _safe_cwd(worktree, step.cwd)
+    if profile.env_file is not None:
+        # Parse now so malformed secret files fail before a long job starts.
+        _read_env_file(profile.env_file)
+
+    base_env = dict(os.environ)
+    if profile.path_prepend:
+        current = base_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        base_env["PATH"] = os.pathsep.join((*profile.path_prepend, current))
+    base_env.update(dict(profile.environment))
+
+    executable = step.argv[0]
+    if os.path.isabs(executable):
+        resolved = Path(executable)
+    elif "/" in executable:
+        relative = Path(executable)
+        if ".." in relative.parts:
+            raise ValueError(
+                f"step {step.id} executable path may not contain '..': {executable!r}"
+            )
+        resolved = (cwd / relative).resolve()
+        root = worktree.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ValueError(
+                f"step {step.id} executable escapes worktree: {executable!r}"
+            )
+    else:
+        found = shutil.which(executable, path=base_env.get("PATH"))
+        if found is None:
+            raise FileNotFoundError(
+                f"step {step.id} executable not found on runtime PATH: {executable!r}"
+            )
+        resolved = Path(found)
+
+    if not resolved.is_file():
+        raise FileNotFoundError(
+            f"step {step.id} executable does not exist: {resolved}"
+        )
+    if not os.access(resolved, os.X_OK):
+        raise PermissionError(
+            f"step {step.id} executable is not executable: {resolved}"
+        )
+    return {
+        "cwd": str(cwd),
+        "executable": str(resolved),
+    }
 
 
 class DirectExecutor:
