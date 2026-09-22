@@ -17,6 +17,14 @@ Once Salamanda has registered an ID, do not edit and reuse that ID. A content-ha
 
 Use a new ID for a revised instruction.
 
+## Source commit
+
+For the normal repository branch, no extra field is required: Salamanda automatically pins the discovery commit SHA.
+
+This means a task queued at commit A still executes against A even if the branch advances to B before dispatch.
+
+Use `base_branch` only when GPT intentionally wants a different branch baseline.
+
 ## Common task fields
 
 ```toml
