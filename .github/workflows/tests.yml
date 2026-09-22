@@ -23,9 +23,15 @@ jobs:
 
       - name: Host execution capabilities
         run: |
-          systemd --version | head -n 1 || true
+          systemctl --version | head -n 1 || true
           loginctl show-user "$USER" -p Linger || true
-          systemctl --user is-system-running || true
+          RUNTIME="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$RUNTIME"
+          if [[ -S "$RUNTIME/bus" ]]; then
+            XDG_RUNTIME_DIR="$RUNTIME"             DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME/bus"               systemctl --user is-system-running || true
+          else
+            echo "user-bus=unavailable (production installer enables linger)"
+          fi
 
       - name: Compile
         run: python3 -m compileall -q src tests
