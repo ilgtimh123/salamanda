@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+import fcntl
 import logging
 import threading
 import time
@@ -29,6 +30,19 @@ class Controller:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         root = cfg.controller.workspace_root
+        root.mkdir(parents=True, exist_ok=True)
+        self._process_lock_file = (root / "controller.lock").open("a+")
+        try:
+            fcntl.flock(
+                self._process_lock_file.fileno(),
+                fcntl.LOCK_EX | fcntl.LOCK_NB,
+            )
+        except BlockingIOError as exc:
+            self._process_lock_file.close()
+            raise RuntimeError(
+                f"another Salamanda controller already owns workspace {root}"
+            ) from exc
+
         (root / "repos").mkdir(parents=True, exist_ok=True)
         (root / "runs").mkdir(parents=True, exist_ok=True)
         (root / "artifacts").mkdir(parents=True, exist_ok=True)
@@ -69,6 +83,10 @@ class Controller:
     def close(self) -> None:
         self.pool.shutdown(wait=True, cancel_futures=False)
         self.state.close()
+        try:
+            fcntl.flock(self._process_lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._process_lock_file.close()
 
     def scan_repo(self, rr: RepoRuntime) -> None:
         try:
@@ -80,9 +98,18 @@ class Controller:
                     task = parse_task(path)
                     if not task.is_pending:
                         continue
-                    self.state.upsert_discovered(
+                    row = self.state.upsert_discovered(
                         rr.cfg.id, task.id, task.spec_hash, task.result_branch
                     )
+                    if row.spec_hash != task.spec_hash:
+                        log.error(
+                            "%s: task id conflict task=%s original_hash=%s new_hash=%s",
+                            rr.cfg.id,
+                            task.id,
+                            row.spec_hash,
+                            task.spec_hash,
+                        )
+                        continue
                     if task.steps:
                         self.state.sync_steps(
                             rr.cfg.id,
