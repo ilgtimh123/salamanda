@@ -1,90 +1,246 @@
 # Architecture
 
-## Design target
+## Core principle
 
-One always-on Linux controller manages several repositories without keeping an LLM loaded for idle polling. Git operations, locking, scheduling, validation, retries, and push are deterministic; the LLM/coding agent is invoked only after a runnable task is discovered.
+Salamanda is not the reasoning brain.
 
-## Data plane
-
-```text
-GitHub repositories
-  A   B   C   D   E
-  |   |   |   |   |
-  +---+---+---+---+
-          |
-   staggered git fetch
-          |
-    Salamanda controller
-      |          |
-   SQLite      queue
-      |          |
-      +---- dispatcher ----+
-                           |
-                    max N task workers
-                           |
-                    isolated git worktree
-                           |
-                    coding-agent command
-                           |
-                    scope validation
-                           |
-                    test commands
-                           |
-                    commit + push
-```
-
-## Why persistent clones
-
-Each configured repository is cloned once into `workspace_root/repos/<repo-id>`. A scan performs an incremental `git fetch`, resets only the dedicated polling clone to `origin/<base>`, and scans task files. Task edits happen in separate worktrees under `workspace_root/runs/`, so polling never destroys agent work.
-
-Git supports filtered fetch/partial-clone behavior such as `--filter=blob:none`; Salamanda uses it for initial clones to reduce unnecessary blob transfer while still allowing Git to hydrate required content on demand.
-
-## Five repos every five minutes
-
-With `poll_seconds=300`, `stagger_seconds=0`, and five enabled repos, Salamanda computes an initial ~60-second offset:
+GPT decides **what should be done**, **why**, **what outcomes are acceptable**, and **what contingencies are allowed**. Salamanda implements the machine-level control plane that executes those decisions exactly.
 
 ```text
-00:00 A
-00:01 B
-00:02 C
-00:03 D
-00:04 E
-00:05 A
-...
+GPT
+ │
+ │ TASK / PLAYBOOK
+ ▼
+GitHub
+ │
+ ▼
+Task parser
+ │
+ ▼
+Immutable task snapshot
+ │
+ ▼
+SQLite task/step state
+ │
+ ▼
+Scheduler / resource manager
+ │
+ ▼
+systemd-user executor
+ │
+ ▼
+local attempt artifacts
+ │
+ ▼
+Evaluation engine
+ │
+ ▼
+durable result outbox
+ │
+ ▼
+Git result branch
+ │
+ ▼
+GPT
 ```
 
-Each repo is still checked every five minutes, but network and disk bursts are spread out. The polling layer does not call an LLM.
+## Task lifecycle
 
-## Execution lifecycle
+Typical task states:
 
-1. Fetch base branch.
-2. Parse `.agent/tasks/*.md`.
-3. Upsert task state in SQLite (`pending/retry/running/completed/failed`).
-4. Allocate at most one active worker per repo and at most `max_parallel_tasks` globally.
-5. Create/reuse an isolated task worktree on `result_branch`.
-6. Send the task to the configured agent command on stdin.
-7. Reject changes outside `allowed_paths`.
-8. Run `git diff --check` and task validation commands.
-9. Write result manifest.
-10. Commit and push immediately. Polling is not involved in completion detection because the worker owns the subprocess lifecycle.
+```text
+pending
+  ↓
+running
+  ↓
+validating
+  ↓
+publish_pending
+  ↓
+completed
+```
 
-If the daemon restarts while a task is marked `running`, startup recovery moves it back to `retry` so the task cannot remain stuck forever.
+Terminal exceptional states include:
 
-## Retry model
+```text
+needs_gpt
+spec_conflict
+failed (legacy paths)
+```
 
-Failures are retried using configurable backoff, e.g. 5, 10, 15, 20, 30 minutes. The previous failure is injected into the next prompt. When safe, the failed attempt is checkpointed on the task branch so the next attempt can continue from concrete work instead of starting from zero.
+Step states include:
 
-## Security boundary
+```text
+pending
+running
+succeeded
+failed
+skipped
+needs_gpt
+```
 
-The allowlist validates Git changes, but it is **not an OS sandbox**. A malicious or misconfigured agent process could still read host files available to its Linux user. Production deployment should use a dedicated unprivileged service account and, for stronger isolation, a container/bubblewrap/VM wrapper in `agent.command`. Never run the agent as root or grant passwordless sudo.
+## Atomic claim
 
-## Architecture references
+Before a worker enters the thread pool, the controller atomically changes a ready task to `running` in SQLite.
 
-This implementation was independently designed after reviewing patterns from:
+This prevents a worker-construction exception from leaving a task `pending` and redispatching it in an infinite loop.
 
-- `mad-core/mad-edge`: durable sessions, scheduling, cross-repo handoff, auto-sync/PR concepts.
-- `OpenHands/automation`: separation of scheduling/dispatch from agent execution, run history, watchdog concepts.
-- `RooCodeInc/Roomote`: isolated repo workspaces, parallel agents, auditability and PR-oriented completion.
-- GitHub webhook documentation: event-driven notifications as an optional future accelerator over polling.
+A workspace-level file lock also prevents two controller processes from managing the same SQLite/worktree set simultaneously.
 
-No source code from those projects is copied into Salamanda.
+## Immutable task specification
+
+When a task is discovered, Salamanda stores an immutable local copy under the workspace task store.
+
+This serves two purposes:
+
+1. recovery does not depend on the Git task file still existing after restart;
+2. the controller can verify the task hash before resuming a long-running plan.
+
+Reusing a task ID with a different hash creates `spec_conflict`.
+
+## Step compiler contract
+
+Each step is declarative data:
+
+- `id`
+- `argv[]`
+- `cwd`
+- `depends_on[]`
+- `profile`
+- `resource_group`
+- `timeout_minutes`
+- `idempotent`
+- `max_attempts`
+- `retry_delay_seconds`
+- `success_exit_codes[]`
+- optional predeclared exit-code condition
+
+The parser validates dependency existence and cycles before execution.
+
+## Execution backend
+
+### Direct
+
+The direct backend is intended for tests and development.
+
+It launches the exact argv with `subprocess.Popen(..., start_new_session=True)`. It cannot reattach after controller death.
+
+A running direct-backend step may only be retried automatically if GPT marked it idempotent and attempts remain.
+
+### systemd-user
+
+The production backend creates a transient user service for each attempt.
+
+Task argv is not passed through a shell. Salamanda writes a local JSON execution spec and launches a fixed local step wrapper through systemd.
+
+The wrapper:
+
+1. validates worktree/cwd;
+2. builds the local runtime environment;
+3. starts the exact argv;
+4. waits for the command;
+5. atomically writes `runner-result.json`.
+
+The unit name is deterministic from repo/task/step/attempt.
+
+The controller stores that name in SQLite before monitoring the process.
+
+## Controller death
+
+A transient systemd-user service is managed by the user's service manager rather than being owned by the Salamanda process.
+
+After controller restart:
+
+1. local task snapshot restores the exact plan;
+2. SQLite identifies `running` steps;
+3. resource slots are reconstructed;
+4. the new controller queries the persisted unit handle;
+5. if the unit still exists, it reattaches;
+6. if the unit disappeared but `runner-result.json` exists, the durable result is consumed;
+7. if both are gone, retry occurs only when the step is declared idempotent and attempts remain;
+8. otherwise the task becomes `needs_gpt`.
+
+Recovered reservations are released before an abandoned attempt is retried, preventing resource-group deadlock.
+
+## Host reboot
+
+If the whole host reboots, the old transient job usually no longer exists.
+
+The recovery rule remains evidence-based:
+
+- durable runner result exists → consume it;
+- no result + idempotent step + attempts remain → retry;
+- no result + unsafe/non-idempotent step → `needs_gpt`.
+
+The installer enables systemd user lingering so the user manager itself starts at boot and survives logout.
+
+## Resource scheduling
+
+Global `max_parallel_tasks` limits controller workers.
+
+Resource groups add independent limits:
+
+```text
+cpu-heavy = 1
+disk-heavy = 1
+network = 3
+```
+
+This is intentionally simpler than deploying a separate workflow platform on a single server.
+
+## Scope validation
+
+After every successful step, Salamanda immediately inspects changed Git paths.
+
+If a step modified files outside `allowed_paths`:
+
+1. the step becomes `needs_gpt`;
+2. the working changes are not published as task output;
+3. a compact failure result is published instead.
+
+This catches the violating step immediately rather than after later steps obscure causality.
+
+## Validation and evaluation
+
+After all execution steps:
+
+1. Git diff sanity check;
+2. allowlisted task validation commands;
+3. deterministic evaluator suite;
+4. verdict generation.
+
+Exit code 0 is not sufficient if required evidence is missing or invalid.
+
+## Durable publication outbox
+
+Local execution state and a remote Git push cannot be committed atomically.
+
+Salamanda therefore uses an outbox:
+
+```text
+execution/evaluation complete
+        ↓
+stage local publication
+        ↓
+SQLite = publish_pending
+        ↓
+git commit/push
+        ↓
+SQLite terminal state
+```
+
+A Git failure retries only publication.
+
+The outbox has a persistent publish-attempt counter and remains available after retry exhaustion.
+
+## Logs and evidence
+
+Large/raw logs remain local.
+
+GitHub receives compact structured results and summaries. This lowers GPT context cost and reduces the chance of publishing runtime secrets.
+
+## Legacy agent mode
+
+The old coding-agent/Ollama path is retained only for migration. It is not part of the preferred architecture.
+
+No new orchestration feature should depend on a local LLM.
