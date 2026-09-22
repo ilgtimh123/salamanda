@@ -13,6 +13,7 @@ class TaskRow:
     task_id: str
     spec_hash: str
     status: str
+    priority: int
     attempts: int
     next_retry_at: float
     branch: str | None
@@ -59,6 +60,7 @@ class StateDB:
                     task_id TEXT NOT NULL,
                     spec_hash TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 50,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     next_retry_at REAL NOT NULL DEFAULT 0,
                     branch TEXT,
@@ -84,6 +86,14 @@ class StateDB:
                     ON step_state(repo_id, task_id, status);
                 """
             )
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(task_state)")
+            }
+            if "priority" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE task_state ADD COLUMN priority INTEGER NOT NULL DEFAULT 50"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -134,7 +144,14 @@ class StateDB:
                 (repo_id, sha, time.time(), error),
             )
 
-    def upsert_discovered(self, repo_id: str, task_id: str, spec_hash: str, branch: str) -> TaskRow:
+    def upsert_discovered(
+        self,
+        repo_id: str,
+        task_id: str,
+        spec_hash: str,
+        branch: str,
+        priority: int = 50,
+    ) -> TaskRow:
         now = time.time()
         with self._lock, self._conn:
             row = self._conn.execute(
@@ -143,10 +160,13 @@ class StateDB:
             if row is None:
                 self._conn.execute(
                     """
-                    INSERT INTO task_state(repo_id,task_id,spec_hash,status,attempts,next_retry_at,branch,last_error,updated_at)
-                    VALUES(?,?,?,'pending',0,0,?,NULL,?)
+                    INSERT INTO task_state(
+                        repo_id,task_id,spec_hash,status,priority,attempts,
+                        next_retry_at,branch,last_error,updated_at
+                    )
+                    VALUES(?,?,?,'pending',?,0,0,?,NULL,?)
                     """,
-                    (repo_id, task_id, spec_hash, branch, now),
+                    (repo_id, task_id, spec_hash, int(priority), branch, now),
                 )
             elif row["spec_hash"] != spec_hash:
                 self._conn.execute(
@@ -232,10 +252,11 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT repo_id,task_id,spec_hash,status,attempts,next_retry_at,branch,last_error
+                SELECT repo_id,task_id,spec_hash,status,priority,attempts,
+                       next_retry_at,branch,last_error
                 FROM task_state
                 WHERE status IN ('pending','retry') AND attempts < ? AND next_retry_at <= ?
-                ORDER BY updated_at ASC
+                ORDER BY priority DESC, updated_at ASC
                 """,
                 (max_attempts, now),
             ).fetchall()
@@ -245,7 +266,7 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.attempts,
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.priority,t.attempts,
                        t.next_retry_at,t.branch,t.last_error
                 FROM task_state t
                 WHERE t.status='running'
