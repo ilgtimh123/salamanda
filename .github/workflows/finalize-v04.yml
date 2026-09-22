@@ -1,0 +1,50 @@
+name: Finalize long-job health v0.4
+
+on:
+  push:
+    branches:
+      - feature/long-job-health-v0.4
+    paths:
+      - tools/finalize_v04.py
+      - .github/workflows/finalize-v04.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: salamanda-finalize-v04
+  cancel-in-progress: true
+
+jobs:
+  finalize:
+    runs-on: self-hosted
+    timeout-minutes: 20
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/long-job-health-v0.4
+          fetch-depth: 0
+
+      - name: Correct recovery test discovery
+        run: python3 tools/finalize_v04.py
+
+      - name: Compile
+        run: python3 -m compileall -q src tests
+
+      - name: Full unit and integration suite
+        env:
+          PYTHONPATH: src
+        run: |
+          output="$(python3 -m unittest discover -s tests -v 2>&1)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -F "test_restart_preserves_progress_stale_timer_and_does_not_change_execution_state"
+          printf '%s\n' "$output" | grep -F "Ran 52 tests"
+
+      - name: Commit verified final patch
+        run: |
+          git config user.name "Salamanda v0.4 Builder"
+          git config user.email "salamanda-v04@localhost"
+          git add -A
+          git commit -m "test: verify long-job health recovery semantics"
+          git push origin HEAD:feature/long-job-health-v0.4
