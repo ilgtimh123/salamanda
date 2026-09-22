@@ -324,6 +324,7 @@ def _terminal_failure(
     preserve_worktree_changes: bool,
     out_of_scope_paths: list[str] | None = None,
 ) -> None:
+    task_row = state.get_task(repo_cfg.id, task.id)
     steps = _step_payload(state, repo_cfg.id, task.id)
     report = _failure_report()
     payload = {
