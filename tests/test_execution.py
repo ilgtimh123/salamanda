@@ -266,6 +266,123 @@ class ExecutionTests(unittest.TestCase):
             finally:
                 executor.cleanup(unit)
 
+    @unittest.skipUnless(
+        sys.platform.startswith("linux")
+        and shutil.which("systemd-run")
+        and shutil.which("systemctl"),
+        "systemd user services require Linux systemd",
+    )
+    def test_systemd_step_survives_launcher_death_and_reattaches(self):
+        probe = SystemdUserExecutor._run(
+            ["systemctl", "--user", "is-system-running"],
+            timeout=10,
+        )
+        if probe.returncode not in {0, 1}:
+            self.skipTest("systemd user manager unavailable")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worktree = root / "worktree"
+            worktree.mkdir()
+            artifacts = root / "artifacts"
+            output = worktree / "reattached.txt"
+            code = (
+                "import time; from pathlib import Path; "
+                "time.sleep(1.2); "
+                "Path('reattached.txt').write_text('survived\\n')"
+            )
+            step = StepSpec(
+                id="survive-launcher",
+                argv=(sys.executable, "-c", code),
+                cwd=".",
+                depends_on=(),
+                resource_group="default",
+                profile="default",
+                timeout_minutes=1,
+                idempotent=False,
+                max_attempts=1,
+                retry_delay_seconds=0,
+                success_exit_codes=(0,),
+            )
+            cfg = ExecutionConfig(
+                backend="systemd-user",
+                poll_seconds=0.1,
+                max_log_tail_bytes=100_000,
+            )
+            executor = SystemdUserExecutor(cfg)
+            unit = executor.make_unit_name(
+                "testrepo",
+                "REATTACH-INTEGRATION",
+                step.id,
+                1,
+            )
+            helper_code = (
+                "from pathlib import Path; "
+                "from salamanda.config import ExecutionConfig, RuntimeProfile; "
+                "from salamanda.executor import SystemdUserExecutor; "
+                "from salamanda.task import StepSpec; "
+                f"step=StepSpec(id='survive-launcher', argv={step.argv!r}, cwd='.', "
+                "depends_on=(), resource_group='default', profile='default', "
+                "timeout_minutes=1, idempotent=False, max_attempts=1, "
+                "retry_delay_seconds=0, success_exit_codes=(0,)); "
+                "cfg=ExecutionConfig(backend='systemd-user', poll_seconds=0.1, "
+                "max_log_tail_bytes=100000); "
+                "ex=SystemdUserExecutor(cfg); "
+                f"ex.run_or_resume(worktree=Path({str(worktree)!r}), step=step, "
+                "timeout_seconds=30, "
+                f"log_path=Path({str(artifacts / 'stdout.log')!r}), "
+                "env_extra={}, profile=RuntimeProfile(name='default'), "
+                f"unit_name={unit!r}, resume=False)"
+            )
+            env = os.environ.copy()
+            helper = subprocess.Popen(
+                [sys.executable, "-c", helper_code],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    try:
+                        status = executor._show(unit)
+                        if status.get("LoadState") == "loaded":
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                else:
+                    helper_output = helper.communicate(timeout=1)[0]
+                    self.fail(
+                        "transient unit never became visible; "
+                        f"helper output={helper_output}"
+                    )
+
+                helper.terminate()
+                helper.wait(timeout=5)
+
+                result = executor.run_or_resume(
+                    worktree=worktree,
+                    step=step,
+                    timeout_seconds=30,
+                    log_path=artifacts / "stdout.log",
+                    env_extra={},
+                    profile=RuntimeProfile(name="default"),
+                    unit_name=unit,
+                    resume=True,
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(output.read_text(), "survived\n")
+                self.assertTrue(
+                    (artifacts / "runner-result.json").is_file()
+                )
+            finally:
+                if helper.poll() is None:
+                    helper.kill()
+                    helper.wait(timeout=5)
+                executor.cleanup(unit)
+
     def test_recovered_resource_reservation_can_be_released(self):
         cfg = ExecutionConfig(
             backend="direct",
