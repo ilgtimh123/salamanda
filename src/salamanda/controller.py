@@ -167,6 +167,7 @@ class Controller:
                         task.spec_hash,
                         task.result_branch,
                         task.priority,
+                        sha,
                     )
                     if row.spec_hash != task.spec_hash:
                         log.error(
