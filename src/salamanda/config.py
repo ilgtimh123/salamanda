@@ -149,9 +149,19 @@ def load_config(path: str | Path) -> Config:
         for name, item in profiles_raw.items():
             if not isinstance(item, dict):
                 raise ValueError(f"profiles.{name} must be a TOML table")
-            path_prepend = _as_tuple(
+            raw_paths = _as_tuple(
                 item.get("path_prepend", []),
                 name=f"profiles.{name}.path_prepend",
+            )
+            path_prepend = tuple(
+                str(
+                    (
+                        Path(value).expanduser()
+                        if Path(value).expanduser().is_absolute()
+                        else path.parent / Path(value).expanduser()
+                    ).resolve()
+                )
+                for value in raw_paths
             )
             env_raw = item.get("environment", {})
             if not isinstance(env_raw, dict):
@@ -163,7 +173,11 @@ def load_config(path: str | Path) -> Config:
                     path_prepend=path_prepend,
                     environment=tuple((str(k), str(v)) for k, v in env_raw.items()),
                     env_file=(
-                        Path(str(env_file)).expanduser().resolve()
+                        (
+                            Path(str(env_file)).expanduser()
+                            if Path(str(env_file)).expanduser().is_absolute()
+                            else path.parent / Path(str(env_file)).expanduser()
+                        ).resolve()
                         if env_file
                         else None
                     ),
