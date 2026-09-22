@@ -51,6 +51,46 @@ class StateTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_priority_orders_ready_tasks(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered(
+                    "r", "TASK-LOW", "aaa", "agent/TASK-LOW", priority=10
+                )
+                db.upsert_discovered(
+                    "r", "TASK-HIGH", "bbb", "agent/TASK-HIGH", priority=100
+                )
+                ready = db.list_ready(3)
+                self.assertEqual(
+                    [row.task_id for row in ready],
+                    ["TASK-HIGH", "TASK-LOW"],
+                )
+            finally:
+                db.close()
+
+    def test_publish_pending_is_recoverable_without_reclaiming_task(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered(
+                    "r", "TASK-PUB", "aaa", "agent/TASK-PUB"
+                )
+                db.sync_steps("r", "TASK-PUB", ("one",))
+                self.assertEqual(db.claim_task("r", "TASK-PUB", 3), 1)
+                db.mark_step_running("r", "TASK-PUB", "one")
+                db.mark_step_succeeded("r", "TASK-PUB", "one")
+                db.mark_publish_pending("r", "TASK-PUB", retry_after=0)
+                rows = db.list_recoverable_plans()
+                self.assertEqual(
+                    [(row.task_id, row.status) for row in rows],
+                    [("TASK-PUB", "publish_pending")],
+                )
+                self.assertIsNone(db.claim_task("r", "TASK-PUB", 3))
+                self.assertEqual(db.get_task("r", "TASK-PUB").attempts, 1)
+            finally:
+                db.close()
+
     def test_step_plan_running_state_is_preserved_for_reattach(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.db")
