@@ -38,6 +38,19 @@ class StateTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_claim_task_is_atomic_and_only_happens_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered("r", "TASK-C", "aaa", "agent/TASK-C")
+                self.assertEqual(db.claim_task("r", "TASK-C", 3), 1)
+                self.assertIsNone(db.claim_task("r", "TASK-C", 3))
+                row = db.get_task("r", "TASK-C")
+                self.assertEqual(row.status, "running")
+                self.assertEqual(row.attempts, 1)
+            finally:
+                db.close()
+
     def test_step_plan_running_state_is_preserved_for_reattach(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.db")
