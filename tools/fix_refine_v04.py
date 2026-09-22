@@ -63,4 +63,8 @@ text = text.replace(
     'class StatusPublicationTests(unittest.TestCase):',
     1,
 )
+# The refinement payload is itself a raw triple-quoted string. Reduce the two
+# literal backslashes after f""" to one so generated test code uses Python's
+# standard newline-suppression form instead of writing a leading backslash.
+text = text.replace('f"""\\\\', 'f"""\\', 2)
 path.write_text(text, encoding="utf-8")
