@@ -89,11 +89,11 @@ class StateDB:
         with self._lock:
             self._conn.close()
 
-    def recover_running(self) -> int:
-        """Legacy recovery.
+    def recover_legacy_running(self) -> int:
+        """Requeue only legacy tasks.
 
-        Step-mode recovery is refined by the execution backend. Until a
-        re-attachable backend claims a running step, the task is made retryable.
+        Step-mode tasks keep status=running so a re-attachable executor can
+        reconcile the persisted step handle after controller restart.
         """
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -101,15 +101,24 @@ class StateDB:
                 UPDATE task_state
                 SET status='retry', next_retry_at=0,
                     last_error=CASE
-                        WHEN last_error IS NULL OR last_error='' THEN 'controller restarted while task was running'
-                        ELSE last_error || '\ncontroller restarted while task was running'
+                        WHEN last_error IS NULL OR last_error='' THEN 'controller restarted while legacy task was running'
+                        ELSE last_error || '\ncontroller restarted while legacy task was running'
                     END,
                     updated_at=?
                 WHERE status='running'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM step_state s
+                      WHERE s.repo_id=task_state.repo_id
+                        AND s.task_id=task_state.task_id
+                  )
                 """,
                 (time.time(),),
             )
             return int(cur.rowcount)
+
+    def recover_running(self) -> int:
+        """Backward-compatible alias used by older callers."""
+        return self.recover_legacy_running()
 
     def update_repo(self, repo_id: str, sha: str | None, error: str | None = None) -> None:
         with self._lock, self._conn:
@@ -221,6 +230,23 @@ class StateDB:
                 ORDER BY updated_at ASC
                 """,
                 (max_attempts, now),
+            ).fetchall()
+            return [TaskRow(**dict(r)) for r in rows]
+
+    def list_running_plans(self) -> list[TaskRow]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.status,t.attempts,
+                       t.next_retry_at,t.branch,t.last_error
+                FROM task_state t
+                WHERE t.status='running'
+                  AND EXISTS (
+                      SELECT 1 FROM step_state s
+                      WHERE s.repo_id=t.repo_id AND s.task_id=t.task_id
+                  )
+                ORDER BY t.updated_at ASC
+                """
             ).fetchall()
             return [TaskRow(**dict(r)) for r in rows]
 
