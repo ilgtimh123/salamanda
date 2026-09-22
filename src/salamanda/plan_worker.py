@@ -746,7 +746,7 @@ def execute_plan_task(
                 successful = (
                     execution.returncode in step.success_exit_codes
                     and not execution.timed_out
-                    and execution.result in {None, "success"}
+                    and execution.result in {None, "success", "exit-code"}
                 )
 
                 if successful:
