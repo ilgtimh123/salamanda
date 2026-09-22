@@ -1,5 +1,8 @@
 from pathlib import Path
 import json
+import os
+import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -101,6 +104,69 @@ class ExecutionTests(unittest.TestCase):
                 )
             self.assertEqual(result.returncode, 0)
             self.assertEqual(result.result, "success")
+
+    @unittest.skipUnless(
+        shutil.which("systemd-run")
+        and Path(f"/run/user/{os.getuid()}/bus").is_socket(),
+        "systemd user manager required",
+    )
+    def test_systemd_user_executor_runs_real_transient_step(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            step = StepSpec(
+                id="real",
+                argv=(
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; "
+                    "Path('systemd-output.txt').write_text('ok')",
+                ),
+                cwd=".",
+                depends_on=(),
+                resource_group="default",
+                profile="default",
+                timeout_minutes=1,
+                idempotent=True,
+                max_attempts=2,
+                retry_delay_seconds=0,
+                success_exit_codes=(0,),
+            )
+            executor = SystemdUserExecutor(
+                ExecutionConfig(
+                    backend="systemd-user",
+                    poll_seconds=0.1,
+                    max_log_tail_bytes=10000,
+                )
+            )
+            unit = executor.make_unit_name(
+                "test",
+                f"TASK-{root.name}",
+                "real",
+                1,
+            )
+            log_path = root / "attempt-1" / "stdout.log"
+            try:
+                result = executor.run_or_resume(
+                    worktree=root,
+                    step=step,
+                    timeout_seconds=60,
+                    log_path=log_path,
+                    env_extra={},
+                    profile=RuntimeProfile(name="default"),
+                    unit_name=unit,
+                    resume=False,
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.result, "success")
+                self.assertEqual(
+                    (root / "systemd-output.txt").read_text(),
+                    "ok",
+                )
+                self.assertTrue(
+                    (log_path.parent / "runner-result.json").exists()
+                )
+            finally:
+                executor.cleanup(unit)
 
     def test_resource_manager_enforces_named_group_count(self):
         cfg = ExecutionConfig(
