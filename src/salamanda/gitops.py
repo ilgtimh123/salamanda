@@ -121,7 +121,8 @@ class GitRepo:
                 if i + 1 < len(parts) and parts[i + 1]:
                     path = parts[i + 1]
                     i += 1
-            paths.append(path)
+            if not (path == ".agent/local" or path.startswith(".agent/local/")):
+                paths.append(path)
             i += 1
         return sorted(set(paths))
 
@@ -153,7 +154,10 @@ class GitRepo:
 
     @staticmethod
     def commit_and_push(worktree: Path, branch: str, message: str) -> str:
-        run(["git", "add", "-A"], cwd=worktree)
+        run(
+            ["git", "add", "-A", "--", ".", ":(exclude).agent/local/**"],
+            cwd=worktree,
+        )
         staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=worktree).returncode != 0
         if staged:
             run(["git", "commit", "-m", message], cwd=worktree, timeout=180)
@@ -202,21 +206,21 @@ class GitRepo:
             cwd=clone,
         ).returncode == 0
 
+        remote_sha = None
         if remote_exists:
-            run(["git", "checkout", "--quiet", "-B", branch, f"origin/{branch}"], cwd=clone)
-        elif local_exists:
-            run(["git", "checkout", "--quiet", branch], cwd=clone)
-        else:
-            base_exists = subprocess.run(
-                ["git", "cat-file", "-e", f"{base_ref}^{{commit}}"],
+            remote_sha = run(
+                ["git", "rev-parse", f"origin/{branch}"],
                 cwd=clone,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode == 0
-            start_ref = base_ref if base_exists else f"origin/{self.branch}"
-            run(["git", "checkout", "--quiet", "-B", branch, start_ref], cwd=clone)
+            ).strip()
 
-        run(["git", "reset", "--hard", "HEAD"], cwd=clone)
+        base_exists = subprocess.run(
+            ["git", "cat-file", "-e", f"{base_ref}^{{commit}}"],
+            cwd=clone,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        start_ref = base_ref if base_exists else f"origin/{self.branch}"
+        run(["git", "checkout", "--quiet", "-B", branch, start_ref], cwd=clone)
         run(["git", "clean", "-fd"], cwd=clone)
         path = clone / ".agent" / "status" / f"{task_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,11 +240,11 @@ class GitRepo:
                 cwd=clone,
                 timeout=180,
             )
-        run(
-            ["git", "push", "--set-upstream", "origin", f"HEAD:{branch}"],
-            cwd=clone,
-            timeout=90,
-        )
+        push = ["git", "push", "--set-upstream"]
+        if remote_sha is not None:
+            push.append(f"--force-with-lease=refs/heads/{branch}:{remote_sha}")
+        push.extend(["origin", f"HEAD:{branch}"])
+        run(push, cwd=clone, timeout=90)
         return branch
 
     @staticmethod

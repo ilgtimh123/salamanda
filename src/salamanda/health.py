@@ -163,6 +163,11 @@ def sample_health(
             elif previous_progress is None:
                 progress_status = "OBSERVED"
                 last_change = now
+            elif (
+                isinstance(previous_progress, (int, float))
+                and progress < previous_progress
+            ):
+                progress_status = "REGRESSED"
             elif progress != previous_progress:
                 progress_status = "ADVANCING"
                 last_change = now
@@ -189,15 +194,21 @@ def sample_health(
             f"heartbeat stale for {heartbeat_age:.1f}s "
             f"(limit={spec.stale_after_seconds}s)"
         )
+    elif parse_error is not None:
+        health_status = "UNKNOWN"
+        reason = f"health JSON unreadable: {parse_error}"
+    elif progress_status == "REGRESSED":
+        health_status = "UNKNOWN"
+        reason = (
+            f"progress regressed from {previous_progress!r} "
+            f"to {progress!r}"
+        )
     elif progress_stalled:
         health_status = "STALLED"
         reason = (
             f"progress unchanged for {now - last_change:.1f}s "
             f"(limit={spec.progress_stale_after_seconds}s)"
         )
-    elif parse_error is not None:
-        health_status = "UNKNOWN"
-        reason = f"health JSON unreadable: {parse_error}"
     else:
         health_status = "HEALTHY"
         reason = "heartbeat fresh"
@@ -312,7 +323,6 @@ class HealthMonitor:
     def start(self) -> None:
         if self._thread is not None:
             raise RuntimeError("health monitor already started")
-        self.poll_once(force_publish=True)
         self._thread = threading.Thread(
             target=self._run,
             name=f"health-{self.task_id}-{self.step_id}",
@@ -323,7 +333,14 @@ class HealthMonitor:
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=max(2.0, self.spec.poll_seconds + 1.0))
+            self._thread.join(timeout=max(5.0, self.spec.poll_seconds + 2.0))
+            if self._thread.is_alive():
+                (self.attempt_root / "health_monitor_error.txt").write_text(
+                    "health monitor did not stop before deadline; "
+                    "skipping final poll to avoid concurrent status publishers\n",
+                    encoding="utf-8",
+                )
+                return
         try:
             self.poll_once(force_publish=True)
         except Exception as exc:

@@ -284,7 +284,7 @@ idempotent = true
 max_attempts = 2
 
 health = {
-  path = "runtime/progress.json",
+  path = ".agent/local/health.json",
   stale_after_seconds = 1800,
   startup_grace_seconds = 120,
   poll_seconds = 5,
@@ -299,6 +299,7 @@ health = {
 Salamanda treats heartbeat freshness and progress movement as separate signals:
 
 - fresh heartbeat + moving progress → `HEALTHY`;
+- a numeric progress counter moving backwards → `UNKNOWN` (`REGRESSED`);
 - missing heartbeat during startup grace → `STARTING`;
 - stale/missing heartbeat after the configured limit → `STALLED`;
 - fresh heartbeat but unchanged progress beyond its separate limit → `STALLED`;

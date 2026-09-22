@@ -260,7 +260,7 @@ Process liveness is not treated as proof of forward progress. Salamanda therefor
 2. heartbeat freshness (`MISSING/FRESH/STALE`);
 3. progress movement (`NOT_CONFIGURED/UNKNOWN/OBSERVED/ADVANCING/UNCHANGED`).
 
-The derived health state is `STARTING`, `HEALTHY`, `STALLED`, or `UNKNOWN`.
+The derived health state is `STARTING`, `HEALTHY`, `STALLED`, or `UNKNOWN`. A monotonic numeric progress counter moving backwards is `REGRESSED` and produces `UNKNOWN`, never `ADVANCING`.
 
 The monitor runs beside the blocking executor and stores each snapshot in SQLite plus the attempt artifact directory. After controller restart, a reattached systemd job receives a new monitor which starts from the persisted snapshot, so the last progress-change timestamp is not lost.
 

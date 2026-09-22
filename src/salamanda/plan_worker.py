@@ -209,6 +209,59 @@ def _failure_report() -> EvaluationReport:
     return EvaluationReport(verdict="FAIL", results=())
 
 
+def _publish_terminal_live_status(
+    *,
+    cfg: Config,
+    repo_cfg: RepoConfig,
+    repo: GitRepo,
+    task: TaskSpec,
+    state: StateDB,
+    final_status: str,
+    result_branch: str,
+) -> None:
+    if not any(step.health is not None for step in task.steps):
+        return
+    steps = _step_payload(state, repo_cfg.id, task.id)
+    health_rows = [row for row in steps if row.get("health") is not None]
+    health = health_rows[-1]["health"] if health_rows else None
+    task_row = state.get_task(repo_cfg.id, task.id)
+    payload = {
+        "schema": 1,
+        "task_id": task.id,
+        "task_hash": task.spec_hash,
+        "repo_id": repo_cfg.id,
+        "task_status": final_status,
+        "execution_backend": cfg.execution.backend,
+        "result_branch": result_branch,
+        "status_branch": f"status/{task.id}",
+        "source_sha": task_row.source_sha,
+        "health": health,
+        "steps": steps,
+        "updated_at": _utcnow(),
+    }
+    error_path = (
+        cfg.controller.workspace_root
+        / "artifacts"
+        / repo_cfg.id
+        / task.id
+        / "terminal_status_publish_error.txt"
+    )
+    try:
+        repo.publish_status(
+            task.id,
+            payload,
+            task_row.source_sha or task.base_branch or repo_cfg.branch,
+            cfg.controller.workspace_root / "status" / repo_cfg.id,
+        )
+        error_path.unlink(missing_ok=True)
+    except Exception as exc:
+        error_path.parent.mkdir(parents=True, exist_ok=True)
+        error_path.write_text(
+            f"{type(exc).__name__}: {exc}\n",
+            encoding="utf-8",
+        )
+
+
 def _stage_publication(
     *,
     cfg: Config,
@@ -297,6 +350,15 @@ def _publish_staged(
             state.mark_needs_gpt(repo_cfg.id, task.id, error)
             completed = False
 
+        _publish_terminal_live_status(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            repo=repo,
+            task=task,
+            state=state,
+            final_status=publication.final_status,
+            result_branch=branch,
+        )
         outbox.remove(repo_cfg.id, task.id)
         return WorkResult(
             completed=completed,

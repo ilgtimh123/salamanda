@@ -275,6 +275,6 @@ Example health JSON:
 }
 ```
 
-Salamanda uses the file modification time as the heartbeat timestamp. It publishes only selected numeric progress/total values and the explicitly configured phase label, not the complete JSON file.
+Salamanda uses the file modification time as the heartbeat timestamp. The recommended location is `.agent/local/...`; this namespace is excluded from result diffs/commits so health/control-plane files do not become deliverables. It publishes only selected numeric progress/total values and the explicitly configured phase label, not the complete JSON file.
 
 `STALLED` means "the declared health evidence is stale". It does not authorize Salamanda to kill, restart, or invent a recovery command.
