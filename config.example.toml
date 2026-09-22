@@ -15,11 +15,35 @@ allowed_test_prefixes = [
   "pnpm ", "yarn ", "go test", "cargo test", "make test", "make check"
 ]
 
+# Step-mode tasks are the preferred architecture: GPT writes exact argv,
+# dependencies, retry rules and evidence checks; Salamanda only executes.
+[execution]
+backend = "systemd-user"
+poll_seconds = 0.5
+max_log_tail_bytes = 200000
+
+[execution.resource_groups]
+default = 2
+cpu-heavy = 1
+disk-heavy = 1
+network = 3
+
+# Runtime profiles are local machine knowledge. Task files reference only the
+# profile name. Put secrets in env_file, never in Git task files.
+[profiles.default]
+path_prepend = []
+environment = { PYTHONUNBUFFERED = "1" }
+
+# Example:
+# [profiles.telehub]
+# path_prepend = ["/srv/telehub/.venv/bin"]
+# environment = { PYTHONUNBUFFERED = "1" }
+# env_file = "~/.config/salamanda/secrets/telehub.env"
+
+# Legacy agent-mode tasks remain supported during migration only.
 [agent]
 command = ["python3", "-m", "salamanda.local_agent"]
 timeout_minutes = 60
-# Built-in local agent defaults: Ollama http://127.0.0.1:11434, model qwen3:8b.
-# Override with SALAMANDA_OLLAMA_URL / SALAMANDA_OLLAMA_MODEL.
 max_output_bytes = 2000000
 
 [[repos]]

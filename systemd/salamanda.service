@@ -1,21 +1,19 @@
 [Unit]
-Description=Salamanda multi-repo coding agent orchestrator
+Description=Salamanda deterministic Git task orchestrator
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=CHANGE_ME
 WorkingDirectory=CHANGE_ME_PROJECT_DIR
 Environment=PYTHONUNBUFFERED=1
 Environment=SALAMANDA_CONFIG=CHANGE_ME_CONFIG
 ExecStart=CHANGE_ME_VENV/bin/salamanda run
 Restart=on-failure
 RestartSec=10
+TimeoutStopSec=15s
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
-ProtectHome=false
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

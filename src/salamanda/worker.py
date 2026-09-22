@@ -106,7 +106,12 @@ def execute_task(
     state: StateDB,
     attempts_before: int,
 ) -> WorkResult:
-    attempt = state.mark_running(repo_cfg.id, task.id)
+    current = state.get_task(repo_cfg.id, task.id)
+    attempt = (
+        max(1, current.attempts, attempts_before)
+        if current.status == "running"
+        else state.mark_running(repo_cfg.id, task.id)
+    )
     base_branch = task.base_branch or repo_cfg.branch
     run_root = cfg.controller.workspace_root / "runs" / repo_cfg.id
     branch = task.result_branch

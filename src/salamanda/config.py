@@ -3,7 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import os
+import re
 import tomllib
+
+REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -11,6 +14,26 @@ class AgentConfig:
     command: tuple[str, ...]
     timeout_minutes: int = 60
     max_output_bytes: int = 2_000_000
+
+
+@dataclass(frozen=True)
+class ExecutionConfig:
+    backend: str = "direct"
+    poll_seconds: float = 0.5
+    max_log_tail_bytes: int = 200_000
+    resource_groups: tuple[tuple[str, int], ...] = (("default", 2),)
+
+    def limit_for(self, group: str) -> int:
+        values = dict(self.resource_groups)
+        return max(1, int(values.get(group, values.get("default", 1))))
+
+
+@dataclass(frozen=True)
+class RuntimeProfile:
+    name: str
+    path_prepend: tuple[str, ...] = ()
+    environment: tuple[tuple[str, str], ...] = ()
+    env_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -45,7 +68,15 @@ class ControllerConfig:
 class Config:
     controller: ControllerConfig
     agent: AgentConfig
+    execution: ExecutionConfig
+    profiles: tuple[RuntimeProfile, ...] = field(default_factory=tuple)
     repos: tuple[RepoConfig, ...] = field(default_factory=tuple)
+
+    def profile(self, name: str) -> RuntimeProfile:
+        for profile in self.profiles:
+            if profile.name == name:
+                return profile
+        raise KeyError(name)
 
 
 def _as_tuple(value, *, name: str) -> tuple[str, ...]:
@@ -61,6 +92,7 @@ def load_config(path: str | Path) -> Config:
 
     c = raw.get("controller", {})
     a = raw.get("agent", {})
+    e = raw.get("execution", {})
 
     workspace = Path(c.get("workspace_root", "~/.local/share/salamanda")).expanduser().resolve()
     retry = tuple(int(x) for x in c.get("retry_backoff_seconds", [300, 600, 900, 1200, 1800]))
@@ -88,12 +120,81 @@ def load_config(path: str | Path) -> Config:
         max_output_bytes=max(10_000, int(a.get("max_output_bytes", 2_000_000))),
     )
 
+    backend = str(e.get("backend", "direct")).strip()
+    if backend not in {"direct", "systemd-user"}:
+        raise ValueError("execution.backend must be 'direct' or 'systemd-user'")
+    resource_raw = e.get("resource_groups", {"default": controller.max_parallel_tasks})
+    if not isinstance(resource_raw, dict):
+        raise ValueError("execution.resource_groups must be a TOML table")
+    resource_groups: list[tuple[str, int]] = []
+    for key, value in resource_raw.items():
+        limit = int(value)
+        if limit < 1:
+            raise ValueError(f"execution.resource_groups.{key} must be >= 1")
+        resource_groups.append((str(key), limit))
+    if not any(key == "default" for key, _ in resource_groups):
+        resource_groups.append(("default", controller.max_parallel_tasks))
+    execution = ExecutionConfig(
+        backend=backend,
+        poll_seconds=max(0.1, float(e.get("poll_seconds", 0.5))),
+        max_log_tail_bytes=max(10_000, int(e.get("max_log_tail_bytes", 200_000))),
+        resource_groups=tuple(resource_groups),
+    )
+
+    profiles: list[RuntimeProfile] = [
+        RuntimeProfile(name="default")
+    ]
+    profiles_raw = raw.get("profiles", {})
+    if profiles_raw:
+        if not isinstance(profiles_raw, dict):
+            raise ValueError("profiles must be a TOML table")
+        profiles = []
+        for name, item in profiles_raw.items():
+            if not isinstance(item, dict):
+                raise ValueError(f"profiles.{name} must be a TOML table")
+            raw_paths = _as_tuple(
+                item.get("path_prepend", []),
+                name=f"profiles.{name}.path_prepend",
+            )
+            path_prepend = tuple(
+                str(
+                    (
+                        Path(value).expanduser()
+                        if Path(value).expanduser().is_absolute()
+                        else path.parent / Path(value).expanduser()
+                    ).resolve()
+                )
+                for value in raw_paths
+            )
+            env_raw = item.get("environment", {})
+            if not isinstance(env_raw, dict):
+                raise ValueError(f"profiles.{name}.environment must be a TOML table")
+            env_file = item.get("env_file")
+            profiles.append(
+                RuntimeProfile(
+                    name=str(name),
+                    path_prepend=path_prepend,
+                    environment=tuple((str(k), str(v)) for k, v in env_raw.items()),
+                    env_file=(
+                        (
+                            Path(str(env_file)).expanduser()
+                            if Path(str(env_file)).expanduser().is_absolute()
+                            else path.parent / Path(str(env_file)).expanduser()
+                        ).resolve()
+                        if env_file
+                        else None
+                    ),
+                )
+            )
+        if not any(profile.name == "default" for profile in profiles):
+            profiles.append(RuntimeProfile(name="default"))
+
     repos: list[RepoConfig] = []
     seen: set[str] = set()
     for item in raw.get("repos", []):
         rid = str(item["id"]).strip()
-        if not rid or rid in seen:
-            raise ValueError(f"duplicate or empty repo id: {rid!r}")
+        if not REPO_ID_RE.match(rid) or rid in seen:
+            raise ValueError(f"duplicate or unsafe repo id: {rid!r}")
         seen.add(rid)
         override = item.get("agent_command")
         repos.append(
@@ -110,7 +211,13 @@ def load_config(path: str | Path) -> Config:
 
     if not repos:
         raise ValueError("at least one [[repos]] entry is required")
-    return Config(controller=controller, agent=agent, repos=tuple(repos))
+    return Config(
+        controller=controller,
+        agent=agent,
+        execution=execution,
+        profiles=tuple(profiles),
+        repos=tuple(repos),
+    )
 
 
 def default_config_path() -> Path:
