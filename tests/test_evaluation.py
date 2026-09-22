@@ -62,6 +62,62 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(report.verdict, "PASS")
             self.assertTrue(all(item.status == "PASS" for item in report.results))
 
+    def test_json_string_actual_is_redacted_unless_explicitly_requested(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "secret.json").write_text(
+                json.dumps({"token": "SUPER_SECRET_VALUE"}),
+                encoding="utf-8",
+            )
+
+            hidden = run_evaluators(
+                root,
+                (
+                    EvaluatorSpec(
+                        "hidden",
+                        "json_value",
+                        "error",
+                        {
+                            "path": "secret.json",
+                            "key": "token",
+                            "op": "eq",
+                            "expected": "SUPER_SECRET_VALUE",
+                        },
+                    ),
+                ),
+            )
+            self.assertEqual(hidden.verdict, "PASS")
+            self.assertEqual(
+                hidden.results[0].evidence["actual"],
+                "<redacted>",
+            )
+            self.assertNotIn(
+                "SUPER_SECRET_VALUE",
+                hidden.results[0].message.split("actual=", 1)[-1],
+            )
+
+            exposed = run_evaluators(
+                root,
+                (
+                    EvaluatorSpec(
+                        "exposed",
+                        "json_value",
+                        "error",
+                        {
+                            "path": "secret.json",
+                            "key": "token",
+                            "op": "eq",
+                            "expected": "SUPER_SECRET_VALUE",
+                            "publish_actual": True,
+                        },
+                    ),
+                ),
+            )
+            self.assertEqual(
+                exposed.results[0].evidence["actual"],
+                "SUPER_SECRET_VALUE",
+            )
+
     def test_required_unknown_fails_but_optional_missing_warns(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
