@@ -436,6 +436,41 @@ class RepositoryRegistry:
             "actual_sha256": actual,
         }
 
+    @staticmethod
+    def _managed_write_path(root: Path, relative: str) -> Path:
+        """Return a managed policy path only when it cannot escape the clone.
+
+        Git repositories may contain symlinks. Refuse symlinked parent
+        components and symlink targets before the policy installer reads or
+        writes any Salamanda-managed file.
+        """
+        rel = Path(relative)
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            raise ValueError(f"unsafe managed policy path: {relative!r}")
+
+        root_real = root.resolve(strict=True)
+        current = root
+        for part in rel.parts[:-1]:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"managed policy path crosses symlink: {relative!r}")
+            if current.exists() and not current.is_dir():
+                raise ValueError(f"managed policy parent is not a directory: {relative!r}")
+            current.mkdir(exist_ok=True)
+            resolved_parent = current.resolve(strict=True)
+            if resolved_parent != root_real and root_real not in resolved_parent.parents:
+                raise ValueError(f"managed policy path escapes clone: {relative!r}")
+
+        target = root / rel
+        if target.is_symlink():
+            raise ValueError(f"managed policy target is a symlink: {relative!r}")
+        if target.exists() and not target.is_file():
+            raise ValueError(f"managed policy target is not a regular file: {relative!r}")
+        resolved_target = target.resolve(strict=False)
+        if resolved_target != root_real and root_real not in resolved_target.parents:
+            raise ValueError(f"managed policy path escapes clone: {relative!r}")
+        return target
+
     def install_policy_to_remote(self, repo: ManagedRepo) -> dict[str, Any]:
         management_root = self.workspace / "management"
         management_root.mkdir(parents=True, exist_ok=True)
@@ -448,11 +483,10 @@ class RepositoryRegistry:
             self._run(["git", "config", "user.name", "Salamanda Manager"], cwd=root)
             self._run(["git", "config", "user.email", "salamanda-manager@localhost"], cwd=root)
 
-            managed_policy = root / POLICY_RELATIVE_PATH
-            managed_policy.parent.mkdir(parents=True, exist_ok=True)
+            managed_policy = self._managed_write_path(root, POLICY_RELATIVE_PATH)
             managed_policy.write_text(GPT_POLICY_TEXT, encoding="utf-8")
 
-            meta = root / POLICY_META_PATH
+            meta = self._managed_write_path(root, POLICY_META_PATH)
             meta.write_text(
                 json.dumps(
                     {
@@ -467,12 +501,11 @@ class RepositoryRegistry:
                 encoding="utf-8",
             )
 
-            context = root / PROJECT_CONTEXT_PATH
+            context = self._managed_write_path(root, PROJECT_CONTEXT_PATH)
             if not context.exists():
-                context.parent.mkdir(parents=True, exist_ok=True)
                 context.write_text(PROJECT_CONTEXT_TEMPLATE, encoding="utf-8")
 
-            root_policy = root / ROOT_POLICY_PATH
+            root_policy = self._managed_write_path(root, ROOT_POLICY_PATH)
             if not root_policy.exists():
                 root_policy.write_text(GPT_POLICY_TEXT, encoding="utf-8")
             else:

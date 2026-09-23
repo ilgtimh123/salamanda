@@ -77,6 +77,35 @@ class AuditHardeningTests(unittest.TestCase):
                 self.assertTrue(RepositoryRegistry._argv_is_destructive(argv))
         self.assertFalse(RepositoryRegistry._argv_is_destructive(("rm", "-r", "cache")))
 
+
+    def test_managed_policy_path_rejects_agent_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "repo"
+            outside = base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (root / ".agent").symlink_to(outside, target_is_directory=True)
+
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                RepositoryRegistry._managed_write_path(root, POLICY_RELATIVE_PATH)
+            self.assertFalse((outside / "policy" / "GPT_MUST_READ_BEFORE_DOING.md").exists())
+
+    def test_managed_policy_path_rejects_root_policy_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "repo"
+            outside = base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            victim = outside / "victim.txt"
+            victim.write_text("unchanged", encoding="utf-8")
+            (root / "GPT_MUST_READ_BEFORE_DOING.md").symlink_to(victim)
+
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                RepositoryRegistry._managed_write_path(root, "GPT_MUST_READ_BEFORE_DOING.md")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "unchanged")
+
     def test_atomic_claim_respects_pause(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.sqlite3")
