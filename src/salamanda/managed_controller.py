@@ -225,6 +225,13 @@ class ManagedController(Controller):
                             rr.cfg.poll_seconds or self.cfg.controller.poll_seconds
                         )
                 self._reap()
+                # A disable/remove/identity update may have been deferred only
+                # because a task was active at the start of this loop. Re-sync
+                # immediately after reaping before dispatching anything else;
+                # otherwise one more queued task from the old/disabled runtime
+                # could start in this same loop iteration.
+                if self._deferred_registry_sync:
+                    self._sync_managed_repositories()
                 self._dispatch()
                 time.sleep(self.cfg.controller.scan_tick_seconds)
         finally:
