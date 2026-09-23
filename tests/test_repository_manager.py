@@ -1,6 +1,6 @@
 from pathlib import Path
-
-import pytest
+import tempfile
+import unittest
 
 from salamanda.config import RepoConfig
 from salamanda.repository_manager import (
@@ -11,39 +11,6 @@ from salamanda.repository_manager import (
     RepositoryRegistry,
 )
 from salamanda.task import parse_task
-
-
-def test_normalize_github_repository_url(tmp_path: Path):
-    registry = RepositoryRegistry(tmp_path)
-    assert registry.normalize_url("owner/project") == "https://github.com/owner/project.git"
-    assert registry.normalize_url("https://github.com/owner/project") == "https://github.com/owner/project.git"
-    assert registry.derive_id("https://github.com/owner/project.git") == "project"
-    with pytest.raises(ValueError):
-        registry.normalize_url("https://example.com/owner/project")
-
-
-def test_managed_repo_overrides_bootstrap_and_can_disable(tmp_path: Path):
-    bootstrap = (
-        RepoConfig(id="demo", url="https://github.com/example/demo.git", branch="main"),
-    )
-    registry = RepositoryRegistry(tmp_path, bootstrap)
-    assert registry.effective()["demo"].enabled is True
-    assert registry.effective()["demo"].enforce_policy is False
-
-    registry.upsert(
-        repo_id="demo",
-        url="https://github.com/example/demo.git",
-        branch="dev",
-        enabled=True,
-        enforce_policy=True,
-        install_policy=True,
-    )
-    assert registry.effective()["demo"].branch == "dev"
-    assert registry.policy_required("demo") is True
-
-    registry.set_enabled("demo", False)
-    assert registry.effective()["demo"].enabled is False
-    assert registry.effective_configs() == ()
 
 
 def _write_valid_managed_task(root: Path, policy_hash: str, *, destructive: bool = False) -> Path:
@@ -105,46 +72,100 @@ Return control to GPT with logs.
     return task
 
 
-def test_policy_acknowledgement_is_enforced(tmp_path: Path):
-    registry = RepositoryRegistry(tmp_path)
-    registry.upsert(
-        repo_id="demo",
-        url="https://github.com/example/demo.git",
-        branch="main",
-        enforce_policy=True,
-        install_policy=True,
-    )
-    repo_root = tmp_path / "repo"
-    task_path = _write_valid_managed_task(repo_root, registry.policy_hash)
-    task = parse_task(task_path)
-    registry.validate_task_policy("demo", repo_root, task_path, task)
+class RepositoryManagerTests(unittest.TestCase):
+    def test_normalize_github_repository_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = RepositoryRegistry(Path(tmp))
+            self.assertEqual(
+                registry.normalize_url("owner/project"),
+                "https://github.com/owner/project.git",
+            )
+            self.assertEqual(
+                registry.normalize_url("https://github.com/owner/project"),
+                "https://github.com/owner/project.git",
+            )
+            self.assertEqual(
+                registry.derive_id("https://github.com/owner/project.git"),
+                "project",
+            )
+            with self.assertRaises(ValueError):
+                registry.normalize_url("https://example.com/owner/project")
 
-    text = task_path.read_text(encoding="utf-8").replace("acknowledged = true", "acknowledged = false")
-    task_path.write_text(text, encoding="utf-8")
-    task = parse_task(task_path)
-    with pytest.raises(ValueError, match="acknowledged"):
-        registry.validate_task_policy("demo", repo_root, task_path, task)
+    def test_managed_repo_overrides_bootstrap_and_can_disable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bootstrap = (
+                RepoConfig(id="demo", url="https://github.com/example/demo.git", branch="main"),
+            )
+            registry = RepositoryRegistry(Path(tmp), bootstrap)
+            self.assertTrue(registry.effective()["demo"].enabled)
+            self.assertFalse(registry.effective()["demo"].enforce_policy)
+
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/demo.git",
+                branch="dev",
+                enabled=True,
+                enforce_policy=True,
+                install_policy=True,
+            )
+            self.assertEqual(registry.effective()["demo"].branch, "dev")
+            self.assertTrue(registry.policy_required("demo"))
+
+            registry.set_enabled("demo", False)
+            self.assertFalse(registry.effective()["demo"].enabled)
+            self.assertEqual(registry.effective_configs(), ())
+
+    def test_policy_acknowledgement_is_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry = RepositoryRegistry(root)
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/demo.git",
+                branch="main",
+                enforce_policy=True,
+                install_policy=True,
+            )
+            repo_root = root / "repo"
+            task_path = _write_valid_managed_task(repo_root, registry.policy_hash)
+            task = parse_task(task_path)
+            registry.validate_task_policy("demo", repo_root, task_path, task)
+
+            text = task_path.read_text(encoding="utf-8").replace(
+                "acknowledged = true", "acknowledged = false"
+            )
+            task_path.write_text(text, encoding="utf-8")
+            task = parse_task(task_path)
+            with self.assertRaisesRegex(ValueError, "acknowledged"):
+                registry.validate_task_policy("demo", repo_root, task_path, task)
+
+    def test_destructive_step_requires_explicit_recovery_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry = RepositoryRegistry(root)
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/demo.git",
+                branch="main",
+                enforce_policy=True,
+                install_policy=True,
+            )
+            repo_root = root / "repo"
+            task_path = _write_valid_managed_task(
+                repo_root, registry.policy_hash, destructive=True
+            )
+            task = parse_task(task_path)
+            registry.validate_task_policy("demo", repo_root, task_path, task)
+
+            text = task_path.read_text(encoding="utf-8").replace(
+                'destructive_authorized = true\nrecovery_plan = "Backup exists and build/cache is reproducible from source."\n',
+                "",
+            )
+            task_path.write_text(text, encoding="utf-8")
+            task = parse_task(task_path)
+            with self.assertRaisesRegex(ValueError, "destructive command"):
+                registry.validate_task_policy("demo", repo_root, task_path, task)
 
 
-def test_destructive_step_requires_explicit_recovery_plan(tmp_path: Path):
-    registry = RepositoryRegistry(tmp_path)
-    registry.upsert(
-        repo_id="demo",
-        url="https://github.com/example/demo.git",
-        branch="main",
-        enforce_policy=True,
-        install_policy=True,
-    )
-    repo_root = tmp_path / "repo"
-    task_path = _write_valid_managed_task(repo_root, registry.policy_hash, destructive=True)
-    task = parse_task(task_path)
-    registry.validate_task_policy("demo", repo_root, task_path, task)
-
-    text = task_path.read_text(encoding="utf-8").replace(
-        'destructive_authorized = true\nrecovery_plan = "Backup exists and build/cache is reproducible from source."\n',
-        "",
-    )
-    task_path.write_text(text, encoding="utf-8")
-    task = parse_task(task_path)
-    with pytest.raises(ValueError, match="destructive command"):
-        registry.validate_task_policy("demo", repo_root, task_path, task)
+if __name__ == "__main__":
+    unittest.main()
