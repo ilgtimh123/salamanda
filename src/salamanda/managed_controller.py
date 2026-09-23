@@ -20,8 +20,9 @@ class ManagedController(Controller):
         self.base_cfg = cfg
         self.registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
         merged = replace(cfg, repos=self.registry.effective_configs())
-        super().__init__(merged)
+        super().__init__(merged, allow_empty_repos=True)
         self._registry_revision = self.registry.revision()
+        self._deferred_registry_sync = False
         self._scan_requests: dict[str, float] = {
             repo_id: repo.scan_requested_at
             for repo_id, repo in self.registry.effective().items()
@@ -38,11 +39,24 @@ class ManagedController(Controller):
             and a.agent_command == b.agent_command
         )
 
+    def _quarantine_cached_nonrunning_work(self, repo_id: str, reason: str) -> list[str]:
+        quarantined = self.state.quarantine_repo_nonrunning_work(repo_id, reason)
+        for task_id in quarantined:
+            self._task_specs.pop((repo_id, task_id), None)
+        if quarantined:
+            log.warning(
+                "quarantined stale work repo=%s tasks=%s",
+                repo_id,
+                ",".join(quarantined),
+            )
+        return quarantined
+
     def _sync_managed_repositories(self) -> None:
         revision = self.registry.revision()
-        if revision == self._registry_revision:
+        if revision == self._registry_revision and not self._deferred_registry_sync:
             return
         self._registry_revision = revision
+        self._deferred_registry_sync = False
         effective = self.registry.effective()
         desired = {
             repo_id: repo.to_repo_config()
@@ -54,9 +68,22 @@ class ManagedController(Controller):
         for repo_id in list(self.repos):
             if repo_id in desired:
                 continue
-            if repo_id in self.active_repos:
+            if repo_id in self.active_repos or self.state.repo_has_running_task(repo_id):
                 log.info("deferring repository removal while task is active repo=%s", repo_id)
+                self._deferred_registry_sync = True
                 continue
+            # Disabled repositories remain in the effective registry and retain
+            # their queued task state so a later Enable resumes them. A true
+            # Remove creates a tombstone, so the ID disappears from effective();
+            # quarantine queued/cached work before forgetting the runtime. This
+            # prevents Remove -> re-Add from dispatching a task specification
+            # discovered before the removal.
+            if repo_id not in effective:
+                self._quarantine_cached_nonrunning_work(
+                    repo_id,
+                    "repository removed from Salamanda; queued work requires GPT review before reactivation",
+                )
+                self._scan_requests.pop(repo_id, None)
             self.repos.pop(repo_id, None)
             log.info("repository disabled/removed repo=%s", repo_id)
 
@@ -72,15 +99,31 @@ class ManagedController(Controller):
                 self.repos[repo_id] = RepoRuntime(rc, git, now)
                 log.info("repository hot-added repo=%s branch=%s", repo_id, rc.branch)
             elif not self._same_repo_config(current.cfg, rc):
-                if repo_id in self.active_repos:
-                    log.info("deferring repository update while task is active repo=%s", repo_id)
+                identity_changed = (
+                    current.cfg.url != rc.url or current.cfg.branch != rc.branch
+                )
+                running_old_identity = (
+                    identity_changed and self.state.repo_has_running_task(repo_id)
+                )
+                if repo_id in self.active_repos or running_old_identity:
+                    log.info(
+                        "deferring repository update while old-identity task is active repo=%s",
+                        repo_id,
+                    )
+                    self._deferred_registry_sync = True
                 else:
+                    if identity_changed:
+                        self._quarantine_cached_nonrunning_work(
+                            repo_id,
+                            "repository identity changed; queued work discovered under the previous URL/branch requires GPT review",
+                        )
                     git = GitRepo(
                         self.cfg.controller.workspace_root / "repos" / rc.id,
                         rc.url,
                         rc.branch,
                         self.cfg.controller.git_fetch_timeout_seconds,
                     )
+                    git.reconfigure_origin()
                     self.repos[repo_id] = RepoRuntime(rc, git, now)
                     log.info("repository hot-updated repo=%s branch=%s", repo_id, rc.branch)
 
@@ -98,6 +141,7 @@ class ManagedController(Controller):
             accepted = 0
             rejected = 0
             for path in files:
+                task = None
                 try:
                     task = parse_task(path)
                     if not task.is_pending:
@@ -131,6 +175,25 @@ class ManagedController(Controller):
                     accepted += 1
                 except Exception as exc:
                     rejected += 1
+                    # If policy enforcement was enabled after this task had
+                    # already been discovered, quarantine the old runnable row
+                    # and cached specification so dispatch cannot bypass policy.
+                    try:
+                        task_id = task.id  # type: ignore[union-attr]
+                    except Exception:
+                        task_id = None
+                    if task_id and self.registry.policy_required(rr.cfg.id):
+                        try:
+                            row = self.state.get_task(rr.cfg.id, task_id)
+                            if row.status in {"pending", "retry"}:
+                                self.state.mark_needs_gpt(
+                                    rr.cfg.id,
+                                    task_id,
+                                    f"policy validation rejected queued task: {exc}",
+                                )
+                        except KeyError:
+                            pass
+                        self._task_specs.pop((rr.cfg.id, task_id), None)
                     log.error("%s: rejected task %s: %s", rr.cfg.id, path, exc)
             log.info(
                 "scan repo=%s sha=%s tasks=%d accepted=%d rejected=%d",
@@ -162,6 +225,13 @@ class ManagedController(Controller):
                             rr.cfg.poll_seconds or self.cfg.controller.poll_seconds
                         )
                 self._reap()
+                # A disable/remove/identity update may have been deferred only
+                # because a task was active at the start of this loop. Re-sync
+                # immediately after reaping before dispatching anything else;
+                # otherwise one more queued task from the old/disabled runtime
+                # could start in this same loop iteration.
+                if self._deferred_registry_sync:
+                    self._sync_managed_repositories()
                 self._dispatch()
                 time.sleep(self.cfg.controller.scan_tick_seconds)
         finally:

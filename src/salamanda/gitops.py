@@ -37,6 +37,7 @@ class GitRepo:
 
     def ensure_clone(self) -> None:
         if (self.root / ".git").exists():
+            self.reconfigure_origin()
             return
         if self.root.exists() and any(self.root.iterdir()):
             raise GitError(f"workspace exists but is not a git clone: {self.root}")
@@ -46,6 +47,19 @@ class GitRepo:
             timeout=max(self.fetch_timeout, 600),
         )
         self._ensure_identity(self.root)
+
+    def reconfigure_origin(self) -> None:
+        """Make an existing clone match the registry URL before any fetch.
+
+        Repository Manager permits an existing ID to be pointed at another
+        repository. Reusing the old directory without updating origin would
+        silently execute the old repository while the UI reports the new URL.
+        """
+        if not (self.root / ".git").exists():
+            return
+        current = run(["git", "remote", "get-url", "origin"], cwd=self.root).strip()
+        if current != self.url:
+            run(["git", "remote", "set-url", "origin", self.url], cwd=self.root)
 
     def _ensure_identity(self, cwd: Path) -> None:
         try:
@@ -117,12 +131,20 @@ class GitRepo:
                 continue
             code = entry[:2]
             path = entry[3:]
+            candidates = [path]
             if code[0] in {"R", "C"} or code[1] in {"R", "C"}:
                 if i + 1 < len(parts) and parts[i + 1]:
-                    path = parts[i + 1]
+                    # porcelain -z reports the destination in the first entry
+                    # and the source as the following NUL-delimited path. Both
+                    # must be scope-checked.
+                    candidates.append(parts[i + 1])
                     i += 1
-            if not (path == ".agent/local" or path.startswith(".agent/local/")):
-                paths.append(path)
+            for candidate in candidates:
+                if not (
+                    candidate == ".agent/local"
+                    or candidate.startswith(".agent/local/")
+                ):
+                    paths.append(candidate)
             i += 1
         return sorted(set(paths))
 
@@ -175,6 +197,7 @@ class GitRepo:
         branch = f"status/{task_id}"
         clone = status_root / task_id
         status_root.mkdir(parents=True, exist_ok=True)
+        status_timeout = min(30, max(5, self.fetch_timeout))
 
         if not (clone / ".git").exists():
             if clone.exists():
@@ -188,14 +211,14 @@ class GitRepo:
                     self.url,
                     str(clone),
                 ],
-                timeout=max(self.fetch_timeout, 600),
+                timeout=status_timeout,
             )
             self._ensure_identity(clone)
 
         run(
             ["git", "fetch", "--quiet", "--prune", "--no-tags", "origin"],
             cwd=clone,
-            timeout=self.fetch_timeout,
+            timeout=status_timeout,
         )
         remote_exists = subprocess.run(
             ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
@@ -234,7 +257,10 @@ class GitRepo:
             ["git", "diff", "--cached", "--quiet"], cwd=clone
         ).returncode != 0
         if staged:
-            health = str(payload.get("health", {}).get("health_status") or "UNKNOWN")
+            health_payload = payload.get("health") or {}
+            if not isinstance(health_payload, dict):
+                health_payload = {}
+            health = str(health_payload.get("health_status") or "UNKNOWN")
             run(
                 ["git", "commit", "-m", f"status({task_id}): {health}"],
                 cwd=clone,
@@ -244,7 +270,7 @@ class GitRepo:
         if remote_sha is not None:
             push.append(f"--force-with-lease=refs/heads/{branch}:{remote_sha}")
         push.extend(["origin", f"HEAD:{branch}"])
-        run(push, cwd=clone, timeout=90)
+        run(push, cwd=clone, timeout=status_timeout)
         return branch
 
     @staticmethod

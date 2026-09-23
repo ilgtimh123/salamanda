@@ -260,6 +260,9 @@ def _publish_terminal_live_status(
             f"{type(exc).__name__}: {exc}\n",
             encoding="utf-8",
         )
+        # Bubble the failure into _publish_staged so the durable outbox is
+        # retained and only publication (never task execution) is retried.
+        raise
 
 
 def _stage_publication(

@@ -28,6 +28,15 @@
 <script>
 const result = document.getElementById('repo-result');
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+
 function showResult(value, bad=false) {
   result.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
   result.style.color = bad ? '#ff8f8f' : '';
@@ -90,12 +99,12 @@ async function loadRepos() {
     if (!data.repositories.length) { root.innerHTML = '<p class="empty">No repositories.</p>'; return; }
     root.innerHTML = data.repositories.map(r => `
       <div class="repo-card" style="display:block">
-        <strong>${r.id}</strong>
-        <span>${r.branch} · ${r.enabled ? 'Active' : 'Disabled'} · ${r.source}</span>
-        <span>${r.running} running · ${r.queued} queued · ${r.attention} attention</span>
-        <span>Policy: ${r.policy.status}${r.enforce_policy ? ' (enforced)' : ''}</span>
-        <small>${r.url}</small>
-        <small>scan ${r.last_scan_human}${r.last_error ? ' · ERROR: ' + r.last_error : ''}</small>
+        <strong>${escapeHtml(r.id)}</strong>
+        <span>${escapeHtml(r.branch)} · ${r.enabled ? 'Active' : 'Disabled'} · ${escapeHtml(r.source)}</span>
+        <span>${Number(r.running) || 0} running · ${Number(r.queued) || 0} queued · ${Number(r.attention) || 0} attention</span>
+        <span>Policy: ${escapeHtml(r.policy?.status)}${r.enforce_policy ? ' (enforced)' : ''}</span>
+        <small>${escapeHtml(r.url)}</small>
+        <small>scan ${escapeHtml(r.last_scan_human)}${r.last_error ? ' · ERROR: ' + escapeHtml(r.last_error) : ''}</small>
         <div class="top-actions" style="margin-top:.75rem">
           <button class="button" onclick="repoAction('${r.id}','scan')">Scan now</button>
           <button class="button" onclick="repoAction('${r.id}','policy/update')">Update policy</button>

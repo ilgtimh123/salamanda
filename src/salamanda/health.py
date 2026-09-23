@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 import json
 import os
+import queue
 import threading
 import time
 
@@ -26,6 +27,7 @@ class HealthSnapshot:
     percent: float | None
     phase: str | None
     last_progress_change_at: float | None
+    progress_high_water: float | int | None
     reason: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,6 +94,8 @@ def sample_health(
     previous = _previous_dict(previous_json)
     previous_progress = previous.get("progress")
     previous_change = previous.get("last_progress_change_at")
+    previous_high_water = previous.get("progress_high_water", previous_progress)
+    high_water = _numeric(previous_high_water)
 
     if not path.is_file():
         age = max(0.0, now - started_at)
@@ -111,6 +115,7 @@ def sample_health(
             last_progress_change_at=(
                 float(previous_change) if isinstance(previous_change, (int, float)) else None
             ),
+            progress_high_water=high_water,
             reason=(
                 "health file not created yet"
                 if starting
@@ -160,15 +165,18 @@ def sample_health(
         if spec.progress_key is not None:
             if progress is None:
                 progress_status = "UNKNOWN"
-            elif previous_progress is None:
+            elif high_water is None:
                 progress_status = "OBSERVED"
+                high_water = progress
                 last_change = now
-            elif (
-                isinstance(previous_progress, (int, float))
-                and progress < previous_progress
-            ):
+            elif progress < high_water:
                 progress_status = "REGRESSED"
+            elif progress > high_water:
+                progress_status = "ADVANCING"
+                high_water = progress
+                last_change = now
             elif progress != previous_progress:
+                # Recovered to the previous high-water mark.
                 progress_status = "ADVANCING"
                 last_change = now
             else:
@@ -200,8 +208,8 @@ def sample_health(
     elif progress_status == "REGRESSED":
         health_status = "UNKNOWN"
         reason = (
-            f"progress regressed from {previous_progress!r} "
-            f"to {progress!r}"
+            f"progress below high-water {high_water!r}; "
+            f"current={progress!r}"
         )
     elif progress_stalled:
         health_status = "STALLED"
@@ -228,6 +236,7 @@ def sample_health(
         percent=percent,
         phase=phase,
         last_progress_change_at=last_change,
+        progress_high_water=high_water,
         reason=reason,
     )
 
@@ -266,9 +275,51 @@ class HealthMonitor:
         self.started_at = started_at
         self.publish_callback = publish_callback
         self._stop = threading.Event()
+        self._publisher_stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._publisher_thread: threading.Thread | None = None
+        self._publish_queue: queue.Queue[HealthSnapshot] = queue.Queue(maxsize=1)
+        self._publish_state_lock = threading.Lock()
         self._last_publish_monotonic: float | None = None
         self._last_published_health: str | None = None
+        self._last_enqueued_monotonic: float | None = None
+        self._last_enqueued_health: str | None = None
+
+    def _record_publish_error(self, exc: BaseException) -> None:
+        self.attempt_root.mkdir(parents=True, exist_ok=True)
+        (self.attempt_root / "status_publish_error.txt").write_text(
+            f"{type(exc).__name__}: {exc}\n",
+            encoding="utf-8",
+        )
+
+    def _enqueue_publish(self, snapshot: HealthSnapshot, *, force: bool) -> None:
+        if self.publish_callback is None:
+            return
+        now_mono = time.monotonic()
+        with self._publish_state_lock:
+            reference_health = self._last_enqueued_health or self._last_published_health
+            reference_time = self._last_enqueued_monotonic or self._last_publish_monotonic
+            changed = snapshot.health_status != reference_health
+            due = reference_time is None or now_mono - reference_time >= self.spec.status_publish_seconds
+            if not (force or changed or due):
+                return
+            self._last_enqueued_health = snapshot.health_status
+            self._last_enqueued_monotonic = now_mono
+
+        # Keep only the latest status while GitHub is slow/unavailable. Sampling
+        # and SQLite persistence never wait for a network operation.
+        try:
+            self._publish_queue.put_nowait(snapshot)
+        except queue.Full:
+            try:
+                self._publish_queue.get_nowait()
+                self._publish_queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self._publish_queue.put_nowait(snapshot)
+            except queue.Full:
+                pass
 
     def poll_once(self, *, force_publish: bool = False) -> HealthSnapshot:
         row = self.state.get_step(self.repo_id, self.task_id, self.step_id)
@@ -289,31 +340,33 @@ class HealthMonitor:
             serialized,
         )
         _atomic_json(self.attempt_root / "health.json", payload)
+        self._enqueue_publish(snapshot, force=force_publish)
+        return snapshot
 
-        now_mono = time.monotonic()
-        status_changed = snapshot.health_status != self._last_published_health
-        due = (
-            self._last_publish_monotonic is None
-            or now_mono - self._last_publish_monotonic >= self.spec.status_publish_seconds
-        )
-        if self.publish_callback is not None and (force_publish or status_changed or due):
+    def _publisher_run(self) -> None:
+        while not self._publisher_stop.is_set() or not self._publish_queue.empty():
             try:
-                self.publish_callback(snapshot)
-                self._last_publish_monotonic = now_mono
-                self._last_published_health = snapshot.health_status
+                snapshot = self._publish_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                if self.publish_callback is not None:
+                    self.publish_callback(snapshot)
+                with self._publish_state_lock:
+                    self._last_publish_monotonic = time.monotonic()
+                    self._last_published_health = snapshot.health_status
                 (self.attempt_root / "status_publish_error.txt").unlink(missing_ok=True)
             except Exception as exc:
-                (self.attempt_root / "status_publish_error.txt").write_text(
-                    f"{type(exc).__name__}: {exc}\n",
-                    encoding="utf-8",
-                )
-        return snapshot
+                self._record_publish_error(exc)
+            finally:
+                self._publish_queue.task_done()
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
                 self.poll_once()
             except Exception as exc:
+                self.attempt_root.mkdir(parents=True, exist_ok=True)
                 (self.attempt_root / "health_monitor_error.txt").write_text(
                     f"{type(exc).__name__}: {exc}\n",
                     encoding="utf-8",
@@ -323,6 +376,13 @@ class HealthMonitor:
     def start(self) -> None:
         if self._thread is not None:
             raise RuntimeError("health monitor already started")
+        if self.publish_callback is not None:
+            self._publisher_thread = threading.Thread(
+                target=self._publisher_run,
+                name=f"health-publisher-{self.task_id}-{self.step_id}",
+                daemon=True,
+            )
+            self._publisher_thread.start()
         self._thread = threading.Thread(
             target=self._run,
             name=f"health-{self.task_id}-{self.step_id}",
@@ -331,20 +391,35 @@ class HealthMonitor:
         self._thread.start()
 
     def stop(self) -> None:
+        # Stop sampling first, take one final local snapshot, then allow the
+        # publisher to drain. Remote status publication is bounded separately
+        # in GitRepo.publish_status, so shutdown cannot hang for ten minutes.
         self._stop.set()
+        sampling_stopped = True
         if self._thread is not None:
             self._thread.join(timeout=max(5.0, self.spec.poll_seconds + 2.0))
             if self._thread.is_alive():
+                sampling_stopped = False
+                self.attempt_root.mkdir(parents=True, exist_ok=True)
                 (self.attempt_root / "health_monitor_error.txt").write_text(
-                    "health monitor did not stop before deadline; "
-                    "skipping final poll to avoid concurrent status publishers\n",
+                    "health sampling thread did not stop before deadline\n",
                     encoding="utf-8",
                 )
-                return
-        try:
-            self.poll_once(force_publish=True)
-        except Exception as exc:
-            (self.attempt_root / "health_monitor_error.txt").write_text(
-                f"{type(exc).__name__}: {exc}\n",
-                encoding="utf-8",
-            )
+        if sampling_stopped:
+            try:
+                self.poll_once(force_publish=True)
+            except Exception as exc:
+                self.attempt_root.mkdir(parents=True, exist_ok=True)
+                (self.attempt_root / "health_monitor_error.txt").write_text(
+                    f"{type(exc).__name__}: {exc}\n",
+                    encoding="utf-8",
+                )
+        self._publisher_stop.set()
+        if self._publisher_thread is not None:
+            self._publisher_thread.join(timeout=35.0)
+            if self._publisher_thread.is_alive():
+                self.attempt_root.mkdir(parents=True, exist_ok=True)
+                (self.attempt_root / "status_publish_error.txt").write_text(
+                    "status publisher did not drain before 35s deadline\n",
+                    encoding="utf-8",
+                )

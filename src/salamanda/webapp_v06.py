@@ -2,11 +2,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Mapping
 import os
+import threading
 import time
 
 from .config import Config
 from .dashboard import _age
-from .repository_manager import ManagedRepo, RepositoryRegistry
+from .repository_manager import ManagedRepo, REPO_ID_RE, RepositoryRegistry
 from .state import StateDB
 from .webapp import create_app as create_base_app
 
@@ -66,17 +67,35 @@ def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]
     return rows
 
 
+def _json_bool(payload: dict[str, Any], key: str, default: bool) -> bool:
+    value = payload.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a JSON boolean")
+    return value
+
+
+def _safe_task_glob(value: Any) -> str:
+    glob = str(value or ".agent/tasks/*.md").strip()
+    candidate = Path(glob)
+    if candidate.is_absolute() or ".." in candidate.parts or not glob:
+        raise ValueError("task_glob must be a safe relative glob")
+    return glob
+
+
 def create_app(cfg: Config):
     try:
         from fastapi import HTTPException, Request
         from fastapi.responses import HTMLResponse
         from fastapi.templating import Jinja2Templates
+        from starlette.concurrency import run_in_threadpool
     except ImportError as exc:
         raise RuntimeError("Dashboard dependencies are not installed. Run: pip install '.[dashboard]'") from exc
 
     app = create_base_app(cfg)
     app.version = "0.6.0"
     registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
+    mutation_lock = threading.RLock()
+    app.state.dashboard.repo_provider = registry.effective_configs
     templates = Jinja2Templates(directory=str(Path(__file__).with_name("web") / "templates"))
 
     def require_control(request: Request) -> None:
@@ -85,6 +104,62 @@ def create_app(cfg: Config):
                 status_code=403,
                 detail="repository mutation rejected: use the same dashboard origin or X-Salamanda-Control: 1",
             )
+
+    async def read_json_object(request: Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="request body must be valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="request JSON body must be an object")
+        return payload
+
+    def activate_sync(payload: dict[str, Any]) -> dict[str, Any]:
+        remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
+        repo_id = str(payload.get("id") or remote["id"]).strip()
+        if not REPO_ID_RE.fullmatch(repo_id):
+            raise ValueError(f"unsafe repository id: {repo_id!r}")
+        branch = str(payload.get("branch") or remote["branch"]).strip()
+        enforce_policy = _json_bool(payload, "enforce_policy", True)
+        install_policy = _json_bool(payload, "install_policy", True)
+        poll_raw = payload.get("poll_seconds")
+        poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
+        if poll_seconds is not None and not 5 <= poll_seconds <= 86400:
+            raise ValueError("poll_seconds must be between 5 and 86400")
+        task_glob = _safe_task_glob(payload.get("task_glob"))
+
+        candidate = ManagedRepo(
+            id=repo_id,
+            url=remote["url"],
+            branch=branch,
+            enabled=True,
+            poll_seconds=poll_seconds,
+            task_glob=task_glob,
+            enforce_policy=enforce_policy,
+            install_policy=install_policy,
+            scan_requested_at=time.time(),
+            updated_at=time.time(),
+        )
+        policy_result = None
+        with mutation_lock:
+            if install_policy:
+                policy_result = registry.install_policy_to_remote(candidate)
+            repo = registry.upsert(
+                repo_id=candidate.id,
+                url=candidate.url,
+                branch=candidate.branch,
+                enabled=True,
+                poll_seconds=candidate.poll_seconds,
+                task_glob=candidate.task_glob,
+                enforce_policy=candidate.enforce_policy,
+                install_policy=candidate.install_policy,
+            )
+            registry.request_scan(repo.id)
+        return {
+            "ok": True,
+            "repository": repo.__dict__,
+            "policy": policy_result,
+        }
 
     @app.get("/repositories", response_class=HTMLResponse)
     def repositories_page(request: Request):
@@ -109,56 +184,23 @@ def create_app(cfg: Config):
     @app.post("/api/repositories/validate")
     async def validate_repository(request: Request):
         require_control(request)
-        payload = await request.json()
+        payload = await read_json_object(request)
         try:
-            return {"ok": True, **registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))}
+            remote = await run_in_threadpool(
+                registry.validate_remote,
+                str(payload.get("url", "")),
+                payload.get("branch"),
+            )
+            return {"ok": True, **remote}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/repositories/activate")
     async def activate_repository(request: Request):
         require_control(request)
-        payload = await request.json()
+        payload = await read_json_object(request)
         try:
-            remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
-            repo_id = str(payload.get("id") or remote["id"]).strip()
-            branch = str(payload.get("branch") or remote["branch"]).strip()
-            enforce_policy = bool(payload.get("enforce_policy", True))
-            install_policy = bool(payload.get("install_policy", True))
-            poll_raw = payload.get("poll_seconds")
-            poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
-
-            candidate = ManagedRepo(
-                id=repo_id,
-                url=remote["url"],
-                branch=branch,
-                enabled=True,
-                poll_seconds=poll_seconds,
-                task_glob=str(payload.get("task_glob") or ".agent/tasks/*.md"),
-                enforce_policy=enforce_policy,
-                install_policy=install_policy,
-                scan_requested_at=time.time(),
-                updated_at=time.time(),
-            )
-            policy_result = None
-            if install_policy:
-                policy_result = registry.install_policy_to_remote(candidate)
-            repo = registry.upsert(
-                repo_id=candidate.id,
-                url=candidate.url,
-                branch=candidate.branch,
-                enabled=True,
-                poll_seconds=candidate.poll_seconds,
-                task_glob=candidate.task_glob,
-                enforce_policy=candidate.enforce_policy,
-                install_policy=candidate.install_policy,
-            )
-            registry.request_scan(repo.id)
-            return {
-                "ok": True,
-                "repository": repo.__dict__,
-                "policy": policy_result,
-            }
+            return await run_in_threadpool(activate_sync, payload)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -166,8 +208,9 @@ def create_app(cfg: Config):
     def enable_repository(repo_id: str, request: Request):
         require_control(request)
         try:
-            repo = registry.set_enabled(repo_id, True)
-            registry.request_scan(repo_id)
+            with mutation_lock:
+                repo = registry.set_enabled(repo_id, True)
+                registry.request_scan(repo_id)
             return {"ok": True, "repository": repo.__dict__}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="repository not found") from exc
@@ -176,7 +219,8 @@ def create_app(cfg: Config):
     def disable_repository(repo_id: str, request: Request):
         require_control(request)
         try:
-            repo = registry.set_enabled(repo_id, False)
+            with mutation_lock:
+                repo = registry.set_enabled(repo_id, False)
             return {"ok": True, "repository": repo.__dict__}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="repository not found") from exc
@@ -193,13 +237,16 @@ def create_app(cfg: Config):
     @app.post("/api/repositories/{repo_id}/policy/update")
     def update_repository_policy(repo_id: str, request: Request):
         require_control(request)
-        repo = registry.get(repo_id)
-        if repo is None:
-            raise HTTPException(status_code=404, detail="repository not found")
         try:
-            result = registry.install_policy_to_remote(repo)
-            registry.request_scan(repo_id)
+            with mutation_lock:
+                repo = registry.get(repo_id)
+                if repo is None:
+                    raise KeyError(repo_id)
+                result = registry.install_policy_to_remote(repo)
+                registry.request_scan(repo_id)
             return {"ok": True, "policy": result}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="repository not found") from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -207,11 +254,12 @@ def create_app(cfg: Config):
     def remove_repository(repo_id: str, request: Request):
         require_control(request)
         try:
-            registry.remove(repo_id)
+            with mutation_lock:
+                registry.remove(repo_id)
             return {
                 "ok": True,
                 "local_clone_retained": True,
-                "message": "Repository removed/disabled from Salamanda. Local clone was retained.",
+                "message": "Repository removed from Salamanda management. Local clone was retained.",
             }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="repository not found") from exc

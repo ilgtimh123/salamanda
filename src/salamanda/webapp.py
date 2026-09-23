@@ -104,7 +104,7 @@ def create_app(cfg: Config):
             tasks=data.list_tasks(repo=repo, status=status),
             selected_repo=repo,
             selected_status=status,
-            repos=[r.id for r in cfg.repos],
+            repos=[r.id for r in data.repo_configs()],
         )
 
     @app.get("/tasks/{repo_id}/{task_id}", response_class=HTMLResponse)
