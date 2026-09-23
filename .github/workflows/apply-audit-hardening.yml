@@ -1,0 +1,41 @@
+name: Apply v0.6 audit hardening
+
+on:
+  push:
+    branches:
+      - "fix/v0.6-audit-hardening"
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: self-hosted
+    timeout-minutes: 5
+    steps:
+      - name: Checkout audit branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/v0.6-audit-hardening
+          fetch-depth: 0
+
+      - name: Apply audited fixes
+        run: python3 scripts/apply_audit_hardening.py
+
+      - name: Static sanity
+        run: |
+          python3 -m compileall -q src tests
+          git diff --check
+
+      - name: Commit patched source
+        run: |
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "No patch output"
+            exit 0
+          fi
+          git config user.name "Salamanda Audit Bot"
+          git config user.email "salamanda-audit@localhost"
+          git add src tests
+          git commit -m "fix: harden v0.6 after adversarial audit"
+          git push origin HEAD:fix/v0.6-audit-hardening
