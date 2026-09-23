@@ -42,6 +42,9 @@ def main() -> int:
         return 0
 
     if args.command == "web":
+        # Policy bootstrap performs a temporary metadata clone. Never download
+        # large Git LFS payloads merely to install the Salamanda rule files.
+        os.environ.setdefault("GIT_LFS_SKIP_SMUDGE", "1")
         from .webapp_v06 import run_dashboard
         run_dashboard(cfg, host=args.host, port=args.port)
         return 0
