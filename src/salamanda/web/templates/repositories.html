@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block title %}Repositories · Salamanda{% endblock %}
+{% block heading %}<div><h1>Repository Manager</h1><p>Paste a GitHub repository, validate the server's existing auth, install the GPT policy, and activate it without restarting Salamanda.</p></div>{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="section-title"><h2>Add or update repository</h2><span id="repo-policy-summary" class="badge">loading policy…</span></div>
+  <div class="grid two">
+    <label><strong>GitHub URL</strong><input id="repo-url" type="text" placeholder="https://github.com/owner/project or owner/project" autocomplete="off"></label>
+    <label><strong>Repository ID</strong><input id="repo-id" type="text" placeholder="auto from URL"></label>
+    <label><strong>Branch</strong><input id="repo-branch" type="text" placeholder="auto detect"></label>
+    <label><strong>Poll seconds</strong><input id="repo-poll" type="number" min="5" placeholder="default"></label>
+  </div>
+  <p><label><input id="repo-install-policy" type="checkbox" checked> Install/update <code>GPT_MUST_READ_BEFORE_DOING</code> on activation</label></p>
+  <p><label><input id="repo-enforce-policy" type="checkbox" checked> Enforce exact policy acknowledgement, explicit steps, allowed paths, and deterministic evaluators</label></p>
+  <div class="top-actions">
+    <button class="button" type="button" onclick="validateRepo()">Validate</button>
+    <button class="button good" type="button" onclick="activateRepo()">Validate & Activate</button>
+  </div>
+  <pre id="repo-result" class="log-block" style="margin-top:1rem;white-space:pre-wrap"></pre>
+</section>
+
+<section class="card">
+  <div class="section-title"><h2>Managed repositories</h2><button class="button" type="button" onclick="loadRepos()">Refresh</button></div>
+  <div id="managed-repositories" class="repo-grid"><p class="empty">Loading…</p></div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+const result = document.getElementById('repo-result');
+
+function showResult(value, bad=false) {
+  result.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  result.style.color = bad ? '#ff8f8f' : '';
+}
+
+async function api(path, options={}) {
+  const response = await fetch(path, {headers: {'Content-Type':'application/json'}, ...options});
+  let data;
+  try { data = await response.json(); } catch { data = {detail: await response.text()}; }
+  if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+  return data;
+}
+
+function payload() {
+  return {
+    url: document.getElementById('repo-url').value.trim(),
+    id: document.getElementById('repo-id').value.trim() || null,
+    branch: document.getElementById('repo-branch').value.trim() || null,
+    poll_seconds: document.getElementById('repo-poll').value || null,
+    install_policy: document.getElementById('repo-install-policy').checked,
+    enforce_policy: document.getElementById('repo-enforce-policy').checked
+  };
+}
+
+async function validateRepo() {
+  showResult('Validating repository and current server Git auth…');
+  try {
+    const p = payload();
+    const data = await api('/api/repositories/validate', {method:'POST', body:JSON.stringify({url:p.url, branch:p.branch})});
+    document.getElementById('repo-id').value ||= data.id;
+    document.getElementById('repo-branch').value ||= data.branch;
+    showResult(data);
+  } catch (e) { showResult(e.message, true); }
+}
+
+async function activateRepo() {
+  if (!confirm('Activate this repository in Salamanda? If policy installation is enabled, Salamanda will commit and push its managed GPT policy to the selected branch.')) return;
+  showResult('Validating, installing GPT policy, activating, then requesting an immediate scan…');
+  try {
+    const data = await api('/api/repositories/activate', {method:'POST', body:JSON.stringify(payload())});
+    showResult(data);
+    await loadRepos();
+  } catch (e) { showResult(e.message, true); }
+}
+
+async function repoAction(id, action, confirmText=null) {
+  if (confirmText && !confirm(confirmText)) return;
+  try {
+    const data = await api(`/api/repositories/${encodeURIComponent(id)}/${action}`, {method:'POST', body:'{}'});
+    showResult(data);
+    await loadRepos();
+  } catch (e) { showResult(e.message, true); }
+}
+
+async function loadRepos() {
+  try {
+    const data = await api('/api/repositories');
+    document.getElementById('repo-policy-summary').textContent = `policy v${data.policy.version} · ${data.policy.sha256.slice(0,12)}`;
+    const root = document.getElementById('managed-repositories');
+    if (!data.repositories.length) { root.innerHTML = '<p class="empty">No repositories.</p>'; return; }
+    root.innerHTML = data.repositories.map(r => `
+      <div class="repo-card" style="display:block">
+        <strong>${r.id}</strong>
+        <span>${r.branch} · ${r.enabled ? 'Active' : 'Disabled'} · ${r.source}</span>
+        <span>${r.running} running · ${r.queued} queued · ${r.attention} attention</span>
+        <span>Policy: ${r.policy.status}${r.enforce_policy ? ' (enforced)' : ''}</span>
+        <small>${r.url}</small>
+        <small>scan ${r.last_scan_human}${r.last_error ? ' · ERROR: ' + r.last_error : ''}</small>
+        <div class="top-actions" style="margin-top:.75rem">
+          <button class="button" onclick="repoAction('${r.id}','scan')">Scan now</button>
+          <button class="button" onclick="repoAction('${r.id}','policy/update')">Update policy</button>
+          ${r.enabled
+            ? `<button class="button warn" onclick="repoAction('${r.id}','disable')">Disable</button>`
+            : `<button class="button good" onclick="repoAction('${r.id}','enable')">Enable</button>`}
+          <button class="button danger" onclick="repoAction('${r.id}','remove','Remove/disable ${r.id} from Salamanda? The local clone will be retained.')">Remove</button>
+        </div>
+      </div>`).join('');
+  } catch (e) { showResult(e.message, true); }
+}
+
+loadRepos();
+</script>
+{% endblock %}

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "salamanda-orchestrator"
-version = "0.5.0"
+version = "0.6.0"
 description = "Deterministic GPT-authored task execution manager with health supervision and web dashboard"
 requires-python = ">=3.11"
 authors = [{name = "Salamanda"}]
