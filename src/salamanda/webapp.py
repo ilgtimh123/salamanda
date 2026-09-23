@@ -74,6 +74,13 @@ def create_app(cfg: Config):
     def ctx(request: Request, **extra):
         return {"request": request, **extra}
 
+    def render(request: Request, name: str, **extra):
+        return templates.TemplateResponse(
+            request=request,
+            name=name,
+            context=ctx(request, **extra),
+        )
+
     def require_control(request: Request) -> None:
         if not _control_request_allowed(request.headers):
             raise HTTPException(
@@ -86,23 +93,18 @@ def create_app(cfg: Config):
 
     @app.get("/", response_class=HTMLResponse)
     def overview_page(request: Request):
-        return templates.TemplateResponse(
-            "overview.html",
-            ctx(request, page="overview", model=data.overview()),
-        )
+        return render(request, "overview.html", page="overview", model=data.overview())
 
     @app.get("/tasks", response_class=HTMLResponse)
     def tasks_page(request: Request, repo: str | None = None, status: str | None = None):
-        return templates.TemplateResponse(
+        return render(
+            request,
             "tasks.html",
-            ctx(
-                request,
-                page="tasks",
-                tasks=data.list_tasks(repo=repo, status=status),
-                selected_repo=repo,
-                selected_status=status,
-                repos=[r.id for r in cfg.repos],
-            ),
+            page="tasks",
+            tasks=data.list_tasks(repo=repo, status=status),
+            selected_repo=repo,
+            selected_status=status,
+            repos=[r.id for r in cfg.repos],
         )
 
     @app.get("/tasks/{repo_id}/{task_id}", response_class=HTMLResponse)
@@ -111,17 +113,11 @@ def create_app(cfg: Config):
             task = data.task_detail(repo_id, task_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="task not found")
-        return templates.TemplateResponse(
-            "task.html",
-            ctx(request, page="tasks", task=task),
-        )
+        return render(request, "task.html", page="tasks", task=task)
 
     @app.get("/attention", response_class=HTMLResponse)
     def attention_page(request: Request):
-        return templates.TemplateResponse(
-            "attention.html",
-            ctx(request, page="attention", tasks=data.attention()),
-        )
+        return render(request, "attention.html", page="attention", tasks=data.attention())
 
     @app.get("/api/overview")
     def api_overview():
