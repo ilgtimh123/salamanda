@@ -1,0 +1,33 @@
+name: Temporary policy symlink hardening
+
+on:
+  push:
+    branches: [fix/v0.6-audit-hardening]
+    paths:
+      - .github/workflows/temporary-policy-symlink-hardening.yml
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/v0.6-audit-hardening
+          fetch-depth: 0
+      - name: Apply deterministic patch and remove one-shot scaffolding
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/patch_policy_symlink_guard.py
+          rm -f scripts/patch_policy_symlink_guard.py
+          rm -f .github/workflows/temporary-policy-symlink-hardening.yml
+          python3 -m compileall -q src tests
+          git config user.name "Salamanda Audit"
+          git config user.email "salamanda-audit@localhost"
+          git add -A
+          git diff --cached --check
+          git commit -m "fix: reject symlink escapes during policy installation"
+          git push origin HEAD:fix/v0.6-audit-hardening
