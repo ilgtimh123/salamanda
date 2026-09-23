@@ -27,6 +27,11 @@ jobs:
           else
             echo "round2 patch not committed yet"
           fi
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/salamanda/health.py')
+          p.write_text(p.read_text(encoding='utf-8').rstrip() + '\n', encoding='utf-8')
+          PY
 
       - name: Static sanity
         run: |
