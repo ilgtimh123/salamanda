@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+from dataclasses import replace
+import logging
+import time
+
+from .controller import Controller, RepoRuntime
+from .gitops import GitRepo
+from .repository_manager import RepositoryRegistry
+from .task import parse_task
+
+
+log = logging.getLogger("salamanda")
+
+
+class ManagedController(Controller):
+    """Controller with a persistent hot-reloadable repository registry."""
+
+    def __init__(self, cfg):
+        self.base_cfg = cfg
+        self.registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
+        merged = replace(cfg, repos=self.registry.effective_configs())
+        super().__init__(merged)
+        self._registry_revision = self.registry.revision()
+        self._scan_requests: dict[str, float] = {
+            repo_id: repo.scan_requested_at
+            for repo_id, repo in self.registry.effective().items()
+        }
+
+    @staticmethod
+    def _same_repo_config(a, b) -> bool:
+        return (
+            a.url == b.url
+            and a.branch == b.branch
+            and a.enabled == b.enabled
+            and a.poll_seconds == b.poll_seconds
+            and a.task_glob == b.task_glob
+            and a.agent_command == b.agent_command
+        )
+
+    def _sync_managed_repositories(self) -> None:
+        revision = self.registry.revision()
+        if revision == self._registry_revision:
+            return
+        self._registry_revision = revision
+        effective = self.registry.effective()
+        desired = {
+            repo_id: repo.to_repo_config()
+            for repo_id, repo in effective.items()
+            if repo.enabled
+        }
+        now = time.monotonic()
+
+        for repo_id in list(self.repos):
+            if repo_id in desired:
+                continue
+            if repo_id in self.active_repos:
+                log.info("deferring repository removal while task is active repo=%s", repo_id)
+                continue
+            self.repos.pop(repo_id, None)
+            log.info("repository disabled/removed repo=%s", repo_id)
+
+        for repo_id, rc in desired.items():
+            current = self.repos.get(repo_id)
+            if current is None:
+                git = GitRepo(
+                    self.cfg.controller.workspace_root / "repos" / rc.id,
+                    rc.url,
+                    rc.branch,
+                    self.cfg.controller.git_fetch_timeout_seconds,
+                )
+                self.repos[repo_id] = RepoRuntime(rc, git, now)
+                log.info("repository hot-added repo=%s branch=%s", repo_id, rc.branch)
+            elif not self._same_repo_config(current.cfg, rc):
+                if repo_id in self.active_repos:
+                    log.info("deferring repository update while task is active repo=%s", repo_id)
+                else:
+                    git = GitRepo(
+                        self.cfg.controller.workspace_root / "repos" / rc.id,
+                        rc.url,
+                        rc.branch,
+                        self.cfg.controller.git_fetch_timeout_seconds,
+                    )
+                    self.repos[repo_id] = RepoRuntime(rc, git, now)
+                    log.info("repository hot-updated repo=%s branch=%s", repo_id, rc.branch)
+
+            requested = effective[repo_id].scan_requested_at
+            previous = self._scan_requests.get(repo_id, 0.0)
+            if requested > previous and repo_id in self.repos:
+                self.repos[repo_id].next_poll = now
+            self._scan_requests[repo_id] = requested
+
+    def scan_repo(self, rr: RepoRuntime) -> None:
+        try:
+            sha = rr.git.fetch_and_ff()
+            self.state.update_repo(rr.cfg.id, sha)
+            files = sorted(rr.git.root.glob(rr.cfg.task_glob))
+            accepted = 0
+            rejected = 0
+            for path in files:
+                try:
+                    task = parse_task(path)
+                    if not task.is_pending:
+                        continue
+                    self.registry.validate_task_policy(rr.cfg.id, rr.git.root, path, task)
+                    row = self.state.upsert_discovered(
+                        rr.cfg.id,
+                        task.id,
+                        task.spec_hash,
+                        task.result_branch,
+                        task.priority,
+                        sha,
+                    )
+                    if row.spec_hash != task.spec_hash:
+                        log.error(
+                            "%s: task id conflict task=%s original_hash=%s new_hash=%s",
+                            rr.cfg.id,
+                            task.id,
+                            row.spec_hash,
+                            task.spec_hash,
+                        )
+                        continue
+                    self.task_store.persist(rr.cfg.id, task)
+                    if task.steps:
+                        self.state.sync_steps(
+                            rr.cfg.id,
+                            task.id,
+                            tuple(step.id for step in task.steps),
+                        )
+                    self._task_specs[(rr.cfg.id, task.id)] = task
+                    accepted += 1
+                except Exception as exc:
+                    rejected += 1
+                    log.error("%s: rejected task %s: %s", rr.cfg.id, path, exc)
+            log.info(
+                "scan repo=%s sha=%s tasks=%d accepted=%d rejected=%d",
+                rr.cfg.id,
+                sha[:12],
+                len(files),
+                accepted,
+                rejected,
+            )
+        except Exception as exc:
+            self.state.update_repo(rr.cfg.id, None, str(exc))
+            log.exception("scan failed repo=%s: %s", rr.cfg.id, exc)
+
+    def run_forever(self) -> None:
+        log.info(
+            "starting managed controller repos=%d poll=%ss parallel=%d",
+            len(self.repos),
+            self.cfg.controller.poll_seconds,
+            self.cfg.controller.max_parallel_tasks,
+        )
+        try:
+            while True:
+                self._sync_managed_repositories()
+                now = time.monotonic()
+                for rr in list(self.repos.values()):
+                    if now >= rr.next_poll:
+                        self.scan_repo(rr)
+                        rr.next_poll = now + (
+                            rr.cfg.poll_seconds or self.cfg.controller.poll_seconds
+                        )
+                self._reap()
+                self._dispatch()
+                time.sleep(self.cfg.controller.scan_tick_seconds)
+        finally:
+            self.close()
+
+    def run_once(self) -> None:
+        self._sync_managed_repositories()
+        super().run_once()
