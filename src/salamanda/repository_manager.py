@@ -200,40 +200,62 @@ class RepositoryRegistry:
             "head_sha": head_sha,
         }
 
-    def _load_managed(self) -> dict[str, ManagedRepo]:
+    def _read_registry_payload(self) -> dict[str, Any]:
         with self._lock:
             if not self.path.exists():
                 return {}
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            items = raw.get("repositories", []) if isinstance(raw, dict) else []
-            result: dict[str, ManagedRepo] = {}
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    repo = ManagedRepo(
-                        id=str(item["id"]),
-                        url=str(item["url"]),
-                        branch=str(item.get("branch", "main")),
-                        enabled=bool(item.get("enabled", True)),
-                        poll_seconds=(int(item["poll_seconds"]) if item.get("poll_seconds") is not None else None),
-                        task_glob=str(item.get("task_glob", ".agent/tasks/*.md")),
-                        enforce_policy=bool(item.get("enforce_policy", True)),
-                        install_policy=bool(item.get("install_policy", True)),
-                        scan_requested_at=float(item.get("scan_requested_at", 0.0)),
-                        updated_at=float(item.get("updated_at", 0.0)),
-                    )
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if REPO_ID_RE.fullmatch(repo.id):
-                    result[repo.id] = repo
-            return result
+            return raw if isinstance(raw, dict) else {}
 
-    def _save_managed(self, repos: dict[str, ManagedRepo]) -> None:
+    def _load_managed(self) -> dict[str, ManagedRepo]:
+        raw = self._read_registry_payload()
+        items = raw.get("repositories", [])
+        result: dict[str, ManagedRepo] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                repo = ManagedRepo(
+                    id=str(item["id"]),
+                    url=str(item["url"]),
+                    branch=str(item.get("branch", "main")),
+                    enabled=bool(item.get("enabled", True)),
+                    poll_seconds=(int(item["poll_seconds"]) if item.get("poll_seconds") is not None else None),
+                    task_glob=str(item.get("task_glob", ".agent/tasks/*.md")),
+                    enforce_policy=bool(item.get("enforce_policy", True)),
+                    install_policy=bool(item.get("install_policy", True)),
+                    scan_requested_at=float(item.get("scan_requested_at", 0.0)),
+                    updated_at=float(item.get("updated_at", 0.0)),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if REPO_ID_RE.fullmatch(repo.id):
+                result[repo.id] = repo
+        return result
+
+    def _load_removed(self) -> set[str]:
+        raw = self._read_registry_payload()
+        items = raw.get("removed", [])
+        if not isinstance(items, list):
+            return set()
+        return {
+            str(item)
+            for item in items
+            if isinstance(item, str) and REPO_ID_RE.fullmatch(item)
+        }
+
+    def _save_managed(
+        self,
+        repos: dict[str, ManagedRepo],
+        removed: set[str] | None = None,
+    ) -> None:
+        if removed is None:
+            removed = self._load_removed()
         payload = {
-            "schema": 1,
+            "schema": 2,
             "updated_at": time.time(),
             "repositories": [asdict(repos[key]) for key in sorted(repos)],
+            "removed": sorted(removed),
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
@@ -248,6 +270,7 @@ class RepositoryRegistry:
             return 0, 0
 
     def effective(self) -> dict[str, ManagedRepo]:
+        removed = self._load_removed()
         result: dict[str, ManagedRepo] = {
             repo.id: ManagedRepo(
                 id=repo.id,
@@ -261,8 +284,11 @@ class RepositoryRegistry:
                 updated_at=0.0,
             )
             for repo in self.bootstrap
+            if repo.id not in removed
         }
-        result.update(self._load_managed())
+        for repo_id, repo in self._load_managed().items():
+            if repo_id not in removed:
+                result[repo_id] = repo
         return result
 
     def effective_configs(self) -> tuple[RepoConfig, ...]:
@@ -292,6 +318,8 @@ class RepositoryRegistry:
             raise ValueError(f"unsafe repository id: {repo_id!r}")
         normalized = self.normalize_url(url)
         repos = self._load_managed()
+        removed = self._load_removed()
+        removed.discard(repo_id)
         previous = repos.get(repo_id)
         repo = ManagedRepo(
             id=repo_id,
@@ -306,7 +334,7 @@ class RepositoryRegistry:
             updated_at=time.time(),
         )
         repos[repo_id] = repo
-        self._save_managed(repos)
+        self._save_managed(repos, removed)
         return repo
 
     def set_enabled(self, repo_id: str, enabled: bool) -> ManagedRepo:
@@ -346,15 +374,14 @@ class RepositoryRegistry:
         return repo
 
     def remove(self, repo_id: str) -> None:
+        effective = self.effective()
         repos = self._load_managed()
-        bootstrap_ids = {repo.id for repo in self.bootstrap}
-        if repo_id in bootstrap_ids:
-            self.set_enabled(repo_id, False)
-            return
-        if repo_id not in repos:
+        if repo_id not in effective and repo_id not in repos:
             raise KeyError(repo_id)
-        del repos[repo_id]
-        self._save_managed(repos)
+        removed = self._load_removed()
+        repos.pop(repo_id, None)
+        removed.add(repo_id)
+        self._save_managed(repos, removed)
 
     def policy_status(self, repo_root: Path) -> dict[str, Any]:
         policy = repo_root / POLICY_RELATIVE_PATH
