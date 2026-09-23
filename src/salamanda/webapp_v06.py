@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Mapping
