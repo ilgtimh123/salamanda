@@ -20,18 +20,13 @@ jobs:
           ref: fix/v0.6-audit-hardening
           fetch-depth: 0
 
-      - name: Apply second audited pass when present
+      - name: Apply final audited pass when present
         run: |
-          if [[ -f scripts/apply_audit_hardening_round2.py ]]; then
-            python3 scripts/apply_audit_hardening_round2.py
+          if [[ -f scripts/apply_audit_hardening_round3.py ]]; then
+            python3 scripts/apply_audit_hardening_round3.py
           else
-            echo "round2 patch not committed yet"
+            echo "round3 patch not committed yet"
           fi
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('src/salamanda/health.py')
-          p.write_text(p.read_text(encoding='utf-8').rstrip() + '\n', encoding='utf-8')
-          PY
 
       - name: Static sanity
         run: |
@@ -46,6 +41,6 @@ jobs:
           fi
           git config user.name "Salamanda Audit Bot"
           git config user.email "salamanda-audit@localhost"
-          git add src tests scripts/apply_audit_hardening_round2.py
-          git commit -m "fix: complete second adversarial hardening pass"
+          git add src tests scripts/apply_audit_hardening_round3.py
+          git commit -m "fix: close final adversarial audit findings"
           git push origin HEAD:fix/v0.6-audit-hardening
