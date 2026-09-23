@@ -47,7 +47,29 @@
   </section>
 
   <section class="card">
-    <div class="section-title"><h2>Repositories</h2></div>
-    <div class="repo-grid">{% for repo in model.repos %}<a class="repo-card" href="/tasks?repo={{ repo.id }}"><strong>{{ repo.id }}</strong><span>{{ repo.running }} running · {{ repo.queued }} queued</span><span class="{{ 'text-danger' if repo.attention else '' }}">{{ repo.attention }} attention</span><small>scan {{ repo.last_scan_human }}</small></a>{% endfor %}</div>
+    <div class="section-title"><h2>Repositories</h2><a href="/repositories">Manage repositories</a></div>
+    <div id="overview-repositories" class="repo-grid">
+      {% for repo in model.repos %}<a class="repo-card" href="/tasks?repo={{ repo.id }}"><strong>{{ repo.id }}</strong><span>{{ repo.running }} running · {{ repo.queued }} queued</span><span class="{{ 'text-danger' if repo.attention else '' }}">{{ repo.attention }} attention</span><small>scan {{ repo.last_scan_human }}</small></a>{% endfor %}
+    </div>
   </section>
+{% endblock %}
+{% block scripts %}
+<script>
+(async () => {
+  try {
+    const response = await fetch('/api/repositories');
+    if (!response.ok) return;
+    const data = await response.json();
+    const root = document.getElementById('overview-repositories');
+    root.innerHTML = data.repositories.map(r => `
+      <a class="repo-card" href="/tasks?repo=${encodeURIComponent(r.id)}">
+        <strong>${r.id}</strong>
+        <span>${r.running} running · ${r.queued} queued</span>
+        <span class="${r.attention ? 'text-danger' : ''}">${r.attention} attention</span>
+        <small>${r.enabled ? 'active' : 'disabled'} · ${r.branch} · policy ${r.policy.status}</small>
+        <small>scan ${r.last_scan_human}</small>
+      </a>`).join('');
+  } catch (_) {}
+})();
+</script>
 {% endblock %}
