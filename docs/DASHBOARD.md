@@ -41,14 +41,38 @@ The web UI intentionally exposes only narrow state transitions:
 
 It does **not** accept arbitrary shell commands and does not offer a force-kill button. Existing running/recovery/publication work continues when new dispatch is paused.
 
+All browser mutations must have the same `Origin` as the dashboard. Trusted non-browser clients may instead send:
+
+```text
+X-Salamanda-Control: 1
+```
+
+This header is an explicit local-control opt-in, not an authentication secret.
+
 ## Network safety
 
 There is no RBAC because this deployment is single-user. That does not mean the dashboard should be exposed to the public Internet.
 
-The default service binds to `127.0.0.1`. Recommended access patterns:
+The default service binds to `127.0.0.1` and accepts only these Host values by default:
+
+```text
+127.0.0.1
+localhost
+::1
+```
+
+If the dashboard is intentionally accessed through a Tailscale/LAN hostname or address, add it explicitly:
+
+```bash
+export SALAMANDA_WEB_ALLOWED_HOSTS="127.0.0.1,localhost,100.64.0.10,my-server.tailnet.ts.net"
+```
+
+Recommended access patterns:
 
 - SSH port forwarding;
-- Tailscale/WireGuard with an explicit bind override;
+- Tailscale/WireGuard with an explicit bind and allowed-host override;
 - a private LAN with firewall rules.
+
+The Host allowlist and same-origin mutation check protect the local control surface from ordinary CSRF and DNS-rebinding attacks. They are **not** a replacement for authentication if the service is made public.
 
 Do not bind to `0.0.0.0` on an Internet-facing host without adding an authentication/reverse-proxy layer.
