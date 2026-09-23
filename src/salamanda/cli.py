@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 
 from .config import default_config_path, load_config
 from .controller import Controller
@@ -18,6 +19,9 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("once", help="Scan all repos once and process currently-ready tasks")
     sub.add_parser("scan", help="Scan all repos without waiting for the normal stagger")
     sub.add_parser("status", help="Print state database as JSON")
+    web = sub.add_parser("web", help="Run the local Salamanda dashboard")
+    web.add_argument("--host", default=os.environ.get("SALAMANDA_WEB_HOST", "127.0.0.1"))
+    web.add_argument("--port", type=int, default=int(os.environ.get("SALAMANDA_WEB_PORT", "8765")))
     return p
 
 
@@ -35,6 +39,11 @@ def main() -> int:
             print(json.dumps(db.snapshot(), ensure_ascii=False, indent=2))
         finally:
             db.close()
+        return 0
+
+    if args.command == "web":
+        from .webapp import run_dashboard
+        run_dashboard(cfg, host=args.host, port=args.port)
         return 0
 
     controller = Controller(cfg)

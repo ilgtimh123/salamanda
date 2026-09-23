@@ -94,6 +94,11 @@ class StateDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_step_task
                     ON step_state(repo_id, task_id, status);
+                CREATE TABLE IF NOT EXISTS control_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             columns = {
@@ -651,9 +656,76 @@ class StateDB:
                 (status, exit_code, error[-20000:], now, now, repo_id, task_id, step_id),
             )
 
+    def set_control(self, key: str, value: str) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO control_state(key,value,updated_at)
+                VALUES(?,?,?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value=excluded.value,
+                    updated_at=excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def get_control(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM control_state WHERE key=?",
+                (key,),
+            ).fetchone()
+            return default if row is None else str(row["value"])
+
+    def set_scheduler_paused(self, paused: bool) -> None:
+        self.set_control("scheduler_paused", "1" if paused else "0")
+
+    def is_scheduler_paused(self) -> bool:
+        return self.get_control("scheduler_paused", "0") == "1"
+
+    def cancel_queued_task(self, repo_id: str, task_id: str) -> bool:
+        """Cancel only work that has not started. Running jobs are never killed here."""
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE task_state
+                SET status='cancelled',next_retry_at=0,
+                    last_error='cancelled from Salamanda dashboard',updated_at=?
+                WHERE repo_id=? AND task_id=?
+                  AND status IN ('pending','retry')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM step_state s
+                      WHERE s.repo_id=task_state.repo_id
+                        AND s.task_id=task_state.task_id
+                        AND s.status='running'
+                  )
+                """,
+                (now, repo_id, task_id),
+            )
+            return cur.rowcount == 1
+
+    def retry_publication_now(self, repo_id: str, task_id: str) -> bool:
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE task_state
+                SET next_retry_at=0,updated_at=?
+                WHERE repo_id=? AND task_id=? AND status='publish_pending'
+                """,
+                (now, repo_id, task_id),
+            )
+            return cur.rowcount == 1
+
     def snapshot(self) -> dict:
         with self._lock:
             repos = [dict(r) for r in self._conn.execute("SELECT * FROM repo_state ORDER BY repo_id")]
             tasks = [dict(r) for r in self._conn.execute("SELECT * FROM task_state ORDER BY updated_at DESC")]
             steps = [dict(r) for r in self._conn.execute("SELECT * FROM step_state ORDER BY updated_at DESC")]
-            return {"repos": repos, "tasks": tasks, "steps": steps}
+            controls = {
+                str(r["key"]): str(r["value"])
+                for r in self._conn.execute("SELECT key,value FROM control_state ORDER BY key")
+            }
+            return {"repos": repos, "tasks": tasks, "steps": steps, "controls": controls}

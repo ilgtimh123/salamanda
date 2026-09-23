@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Tasks · Salamanda{% endblock %}
+{% block heading %}<div><h1>Tasks</h1><p>Queue, execution and publication state.</p></div>{% endblock %}
+{% block content %}
+  <section class="card filters"><form method="get"><select name="repo"><option value="">All repositories</option>{% for repo in repos %}<option value="{{ repo }}" {{ 'selected' if selected_repo == repo else '' }}>{{ repo }}</option>{% endfor %}</select><select name="status"><option value="">All states</option>{% for value in ['pending','retry','running','publish_pending','completed','needs_gpt','failed','cancelled','attention'] %}<option value="{{ value }}" {{ 'selected' if selected_status == value else '' }}>{{ value }}</option>{% endfor %}</select><button class="button">Filter</button></form></section>
+  <section class="card"><div class="table-wrap"><table><thead><tr><th>Task</th><th>Priority</th><th>Status</th><th>Health</th><th>Progress</th><th>Phase</th><th>Updated</th></tr></thead><tbody>
+  {% for task in tasks %}<tr><td><a href="/tasks/{{ task.repo_id }}/{{ task.task_id }}"><strong>{{ task.task_id }}</strong><small>{{ task.repo_id }}</small></a></td><td>{{ task.priority }}</td><td><span class="badge {{ task.status }}">{{ task.status }}</span></td><td><span class="badge {{ (task.health_status or 'none')|lower }}">{{ task.health_status or '—' }}</span></td><td>{% if task.percent is not none %}<div class="progress"><i style="width:{{ task.percent }}%"></i></div><small>{{ '%.1f%%'|format(task.percent) }} · {{ task.progress }} / {{ task.total }}</small>{% else %}—{% endif %}</td><td>{{ task.phase or '—' }}</td><td>{{ task.updated_human }}</td></tr>{% else %}<tr><td colspan="7" class="empty">No tasks match this filter.</td></tr>{% endfor %}
+  </tbody></table></div></section>
+{% endblock %}

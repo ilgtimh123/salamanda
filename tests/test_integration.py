@@ -288,6 +288,70 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(status["result_branch"], "agent/TEST-001")
             self.assertEqual(status["health"]["progress"], 2)
 
+    def test_scheduler_pause_blocks_new_dispatch_but_resume_runs_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            code = (
+                "from pathlib import Path; "
+                "p=Path('src/result.txt'); p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_bytes(b'ran')"
+            )
+            task = textwrap.dedent(
+                f"""\
+                +++
+                id = "TEST-001"
+                status = "pending"
+                result_branch = "agent/TEST-001"
+                allowed_paths = ["src/**"]
+
+                [[steps]]
+                id = "write"
+                argv = [{json.dumps(sys.executable)}, "-c", {json.dumps(code)}]
+                idempotent = true
+                +++
+                Dashboard pause test.
+                """
+            )
+            remote = seed_remote(root, task)
+            workspace = root / "workspace"
+            config = root / "config.toml"
+            config.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [controller]
+                    workspace_root = "{workspace}"
+                    max_parallel_tasks = 1
+                    max_attempts = 1
+
+                    [execution]
+                    backend = "direct"
+
+                    [[repos]]
+                    id = "demo"
+                    url = "{remote}"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(config)
+            from salamanda.state import StateDB
+            pre = StateDB(workspace / "state.sqlite3")
+            pre.set_scheduler_paused(True)
+            pre.close()
+
+            Controller(cfg).run_once()
+            state = StateDB(workspace / "state.sqlite3")
+            try:
+                self.assertEqual(state.get_task("demo", "TEST-001").status, "pending")
+                state.set_scheduler_paused(False)
+            finally:
+                state.close()
+
+            Controller(cfg).run_once()
+            verify = root / "verify-dashboard-pause"
+            git("clone", "--branch", "agent/TEST-001", str(remote), str(verify))
+            self.assertEqual((verify / "src" / "result.txt").read_bytes(), b"ran")
+
     def test_step_plan_runs_without_agent_and_pushes_schema3_result(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

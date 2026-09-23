@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}{{ task.task_id }} · Salamanda{% endblock %}
+{% block body_attrs %}data-task-repo="{{ task.repo_id }}" data-task-id="{{ task.task_id }}"{% endblock %}
+{% block heading %}<div><h1>{{ task.task_id }}</h1><p>{{ task.repo_id }} · source {{ (task.source_sha or '—')[:12] }}</p></div>{% endblock %}
+{% block actions %}
+  {% if task.status in ['pending','retry'] %}<form method="post" action="/control/tasks/{{ task.repo_id }}/{{ task.task_id }}/cancel"><button class="button danger">Cancel queued</button></form>{% endif %}
+  {% if task.status == 'publish_pending' %}<form method="post" action="/control/tasks/{{ task.repo_id }}/{{ task.task_id }}/retry-publication"><button class="button">Retry publication</button></form>{% endif %}
+{% endblock %}
+{% block content %}
+  <section class="grid three">
+    <div class="card stat"><span>Status</span><strong id="task-status">{{ task.status }}</strong></div>
+    <div class="card stat"><span>Health</span><strong id="task-health">{{ task.health_status or '—' }}</strong></div>
+    <div class="card stat"><span>Progress</span><strong id="task-progress">{% if task.percent is not none %}{{ '%.1f%%'|format(task.percent) }}{% else %}—{% endif %}</strong></div>
+  </section>
+  {% if task.last_error %}<div class="banner danger"><strong>Last error</strong><pre>{{ task.last_error }}</pre></div>{% endif %}
+  <section class="card"><div class="section-title"><h2>Steps</h2><span>{{ task.execution_mode or 'unknown' }}</span></div><div class="table-wrap"><table><thead><tr><th>Step</th><th>Status</th><th>Attempts</th><th>Health</th><th>Progress</th><th>Elapsed</th></tr></thead><tbody>
+  {% for step in task.steps %}<tr><td><strong>{{ step.step_id }}</strong><small>{{ step.unit_name or '' }}</small></td><td><span class="badge {{ step.status }}">{{ step.status }}</span></td><td>{{ step.attempts }}</td><td><span class="badge {{ (step.health_status or 'none')|lower }}">{{ step.health_status or '—' }}</span>{% if step.health_reason %}<small>{{ step.health_reason }}</small>{% endif %}</td><td>{% if step.percent is not none %}<div class="progress"><i style="width:{{ step.percent }}%"></i></div><small>{{ '%.1f%%'|format(step.percent) }} · {{ step.progress }} / {{ step.total }}</small>{% else %}{{ step.progress_status or '—' }}{% endif %}</td><td>{{ step.elapsed_human }}</td></tr>{% endfor %}
+  </tbody></table></div></section>
+  <section class="grid two">
+    <div class="card"><div class="section-title"><h2>Live log</h2><button class="button ghost" onclick="refreshTask()">Refresh</button></div><pre id="task-log" class="log">{{ task.log_tail or 'No log output yet.' }}</pre></div>
+    <div class="card"><div class="section-title"><h2>Artifacts</h2><span>{{ task.artifacts|length }} files</span></div><div class="artifact-list">{% for artifact in task.artifacts %}<a href="/api/tasks/{{ task.repo_id }}/{{ task.task_id }}/artifacts/{{ artifact.path }}"><span>{{ artifact.path }}</span><small>{{ artifact.size }} B · {{ artifact.mtime_human }}</small></a>{% else %}<p class="empty">No local artifacts.</p>{% endfor %}</div></div>
+  </section>
+  <section class="card"><div class="section-title"><h2>Task instruction</h2></div><pre class="task-body">{{ task.task_body or 'Task snapshot unavailable.' }}</pre></section>
+{% endblock %}
