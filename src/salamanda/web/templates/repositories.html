@@ -102,7 +102,7 @@ async function loadRepos() {
           ${r.enabled
             ? `<button class="button warn" onclick="repoAction('${r.id}','disable')">Disable</button>`
             : `<button class="button good" onclick="repoAction('${r.id}','enable')">Enable</button>`}
-          <button class="button danger" onclick="repoAction('${r.id}','remove','Remove/disable ${r.id} from Salamanda? The local clone will be retained.')">Remove</button>
+          <button class="button danger" onclick="repoAction('${r.id}','remove','Remove ${r.id} from Salamanda? It will disappear from this list and stop being scanned. The local clone will be retained.')">Remove</button>
         </div>
       </div>`).join('');
   } catch (e) { showResult(e.message, true); }
