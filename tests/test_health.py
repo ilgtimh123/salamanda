@@ -99,7 +99,7 @@ class HealthSamplingTests(unittest.TestCase):
             )
             self.assertEqual(health.progress_status, "REGRESSED")
             self.assertEqual(health.health_status, "UNKNOWN")
-            self.assertIn("regressed", health.reason)
+            self.assertIn("high-water", health.reason)
 
     def test_stale_heartbeat_is_stalled(self):
         with tempfile.TemporaryDirectory() as td:
