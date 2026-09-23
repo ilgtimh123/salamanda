@@ -208,8 +208,9 @@ def create_app(cfg: Config):
     def enable_repository(repo_id: str, request: Request):
         require_control(request)
         try:
-            repo = registry.set_enabled(repo_id, True)
-            registry.request_scan(repo_id)
+            with mutation_lock:
+                repo = registry.set_enabled(repo_id, True)
+                registry.request_scan(repo_id)
             return {"ok": True, "repository": repo.__dict__}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="repository not found") from exc
@@ -218,7 +219,8 @@ def create_app(cfg: Config):
     def disable_repository(repo_id: str, request: Request):
         require_control(request)
         try:
-            repo = registry.set_enabled(repo_id, False)
+            with mutation_lock:
+                repo = registry.set_enabled(repo_id, False)
             return {"ok": True, "repository": repo.__dict__}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="repository not found") from exc
@@ -235,14 +237,16 @@ def create_app(cfg: Config):
     @app.post("/api/repositories/{repo_id}/policy/update")
     def update_repository_policy(repo_id: str, request: Request):
         require_control(request)
-        repo = registry.get(repo_id)
-        if repo is None:
-            raise HTTPException(status_code=404, detail="repository not found")
         try:
             with mutation_lock:
+                repo = registry.get(repo_id)
+                if repo is None:
+                    raise KeyError(repo_id)
                 result = registry.install_policy_to_remote(repo)
                 registry.request_scan(repo_id)
             return {"ok": True, "policy": result}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="repository not found") from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -250,7 +254,8 @@ def create_app(cfg: Config):
     def remove_repository(repo_id: str, request: Request):
         require_control(request)
         try:
-            registry.remove(repo_id)
+            with mutation_lock:
+                registry.remove(repo_id)
             return {
                 "ok": True,
                 "local_clone_retained": True,
