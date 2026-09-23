@@ -216,7 +216,11 @@ class ExecutionTests(unittest.TestCase):
             ["systemctl", "--user", "is-system-running"],
             timeout=10,
         )
-        if probe.returncode not in {0, 1}:
+        if (
+            probe.returncode not in {0, 1}
+            or "Failed to connect to bus" in probe.stdout
+            or "No such file or directory" in probe.stdout
+        ):
             self.skipTest("systemd user manager unavailable")
 
         with tempfile.TemporaryDirectory() as td:
@@ -285,7 +289,11 @@ class ExecutionTests(unittest.TestCase):
             ["systemctl", "--user", "is-system-running"],
             timeout=10,
         )
-        if probe.returncode not in {0, 1}:
+        if (
+            probe.returncode not in {0, 1}
+            or "Failed to connect to bus" in probe.stdout
+            or "No such file or directory" in probe.stdout
+        ):
             self.skipTest("systemd user manager unavailable")
 
         with tempfile.TemporaryDirectory() as td:

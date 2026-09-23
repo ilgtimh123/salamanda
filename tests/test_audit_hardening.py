@@ -160,6 +160,48 @@ class AuditHardeningTests(unittest.TestCase):
         task = {"status":"completed", "steps":[{"status":"succeeded", "health_status":"STALLED", "progress_status":"REGRESSED"}]}
         self.assertFalse(DashboardData._is_attention(task))
 
+    def test_health_sampling_not_blocked_by_slow_status_publish(self):
+        import threading
+        import time
+        from salamanda.health import HealthMonitor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"; work.mkdir()
+            attempt = root / "attempt"; attempt.mkdir()
+            (work / "health.json").write_text(json.dumps({"progress": 1}), encoding="utf-8")
+            db = StateDB(root / "state.sqlite3")
+            try:
+                db.upsert_discovered("r", "T", "h", "agent/T")
+                db.sync_steps("r", "T", ("s",))
+                db.mark_step_running("r", "T", "s", "unit")
+                spec = HealthSpec(
+                    path="health.json", stale_after_seconds=30,
+                    startup_grace_seconds=0, poll_seconds=0.05,
+                    progress_key="progress", total_key=None, phase_key=None,
+                    progress_stale_after_seconds=None, status_publish_seconds=1,
+                )
+                entered = threading.Event()
+                release = threading.Event()
+                def slow_publish(snapshot):
+                    entered.set()
+                    release.wait(2)
+                monitor = HealthMonitor(
+                    worktree=work, spec=spec, state=db, repo_id="r", task_id="T",
+                    step_id="s", attempt_root=attempt, started_at=time.time(),
+                    publish_callback=slow_publish,
+                )
+                monitor.start()
+                self.assertTrue(entered.wait(1))
+                first = json.loads(db.get_step("r", "T", "s").progress_json)["observed_at"]
+                time.sleep(0.18)
+                second = json.loads(db.get_step("r", "T", "s").progress_json)["observed_at"]
+                self.assertGreater(second, first)
+                release.set()
+                monitor.stop()
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

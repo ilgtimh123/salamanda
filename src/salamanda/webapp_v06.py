@@ -2,6 +2,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Mapping
 import os
+import threading
 import time
 
 from .config import Config
@@ -92,6 +93,7 @@ def create_app(cfg: Config):
     app = create_base_app(cfg)
     app.version = "0.6.0"
     registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
+    mutation_lock = threading.RLock()
     app.state.dashboard.repo_provider = registry.effective_configs
     templates = Jinja2Templates(directory=str(Path(__file__).with_name("web") / "templates"))
 
@@ -160,19 +162,20 @@ def create_app(cfg: Config):
                 updated_at=time.time(),
             )
             policy_result = None
-            if install_policy:
-                policy_result = registry.install_policy_to_remote(candidate)
-            repo = registry.upsert(
-                repo_id=candidate.id,
-                url=candidate.url,
-                branch=candidate.branch,
-                enabled=True,
-                poll_seconds=candidate.poll_seconds,
-                task_glob=candidate.task_glob,
-                enforce_policy=candidate.enforce_policy,
-                install_policy=candidate.install_policy,
-            )
-            registry.request_scan(repo.id)
+            with mutation_lock:
+                if install_policy:
+                    policy_result = registry.install_policy_to_remote(candidate)
+                repo = registry.upsert(
+                    repo_id=candidate.id,
+                    url=candidate.url,
+                    branch=candidate.branch,
+                    enabled=True,
+                    poll_seconds=candidate.poll_seconds,
+                    task_glob=candidate.task_glob,
+                    enforce_policy=candidate.enforce_policy,
+                    install_policy=candidate.install_policy,
+                )
+                registry.request_scan(repo.id)
             return {
                 "ok": True,
                 "repository": repo.__dict__,

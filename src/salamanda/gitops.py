@@ -197,6 +197,7 @@ class GitRepo:
         branch = f"status/{task_id}"
         clone = status_root / task_id
         status_root.mkdir(parents=True, exist_ok=True)
+        status_timeout = min(30, max(5, self.fetch_timeout))
 
         if not (clone / ".git").exists():
             if clone.exists():
@@ -210,14 +211,14 @@ class GitRepo:
                     self.url,
                     str(clone),
                 ],
-                timeout=max(self.fetch_timeout, 600),
+                timeout=status_timeout,
             )
             self._ensure_identity(clone)
 
         run(
             ["git", "fetch", "--quiet", "--prune", "--no-tags", "origin"],
             cwd=clone,
-            timeout=self.fetch_timeout,
+            timeout=status_timeout,
         )
         remote_exists = subprocess.run(
             ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
@@ -269,7 +270,7 @@ class GitRepo:
         if remote_sha is not None:
             push.append(f"--force-with-lease=refs/heads/{branch}:{remote_sha}")
         push.extend(["origin", f"HEAD:{branch}"])
-        run(push, cwd=clone, timeout=90)
+        run(push, cwd=clone, timeout=status_timeout)
         return branch
 
     @staticmethod
