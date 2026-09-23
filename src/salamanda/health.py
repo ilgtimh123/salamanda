@@ -275,6 +275,7 @@ class HealthMonitor:
         self.started_at = started_at
         self.publish_callback = publish_callback
         self._stop = threading.Event()
+        self._publisher_stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._publisher_thread: threading.Thread | None = None
         self._publish_queue: queue.Queue[HealthSnapshot] = queue.Queue(maxsize=1)
@@ -343,7 +344,7 @@ class HealthMonitor:
         return snapshot
 
     def _publisher_run(self) -> None:
-        while not self._stop.is_set() or not self._publish_queue.empty():
+        while not self._publisher_stop.is_set() or not self._publish_queue.empty():
             try:
                 snapshot = self._publish_queue.get(timeout=0.2)
             except queue.Empty:
@@ -394,23 +395,26 @@ class HealthMonitor:
         # publisher to drain. Remote status publication is bounded separately
         # in GitRepo.publish_status, so shutdown cannot hang for ten minutes.
         self._stop.set()
+        sampling_stopped = True
         if self._thread is not None:
             self._thread.join(timeout=max(5.0, self.spec.poll_seconds + 2.0))
             if self._thread.is_alive():
+                sampling_stopped = False
                 self.attempt_root.mkdir(parents=True, exist_ok=True)
                 (self.attempt_root / "health_monitor_error.txt").write_text(
                     "health sampling thread did not stop before deadline\n",
                     encoding="utf-8",
                 )
-                return
-        try:
-            self.poll_once(force_publish=True)
-        except Exception as exc:
-            self.attempt_root.mkdir(parents=True, exist_ok=True)
-            (self.attempt_root / "health_monitor_error.txt").write_text(
-                f"{type(exc).__name__}: {exc}\n",
-                encoding="utf-8",
-            )
+        if sampling_stopped:
+            try:
+                self.poll_once(force_publish=True)
+            except Exception as exc:
+                self.attempt_root.mkdir(parents=True, exist_ok=True)
+                (self.attempt_root / "health_monitor_error.txt").write_text(
+                    f"{type(exc).__name__}: {exc}\n",
+                    encoding="utf-8",
+                )
+        self._publisher_stop.set()
         if self._publisher_thread is not None:
             self._publisher_thread.join(timeout=35.0)
             if self._publisher_thread.is_alive():

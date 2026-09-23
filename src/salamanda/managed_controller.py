@@ -75,10 +75,35 @@ class ManagedController(Controller):
                 self.repos[repo_id] = RepoRuntime(rc, git, now)
                 log.info("repository hot-added repo=%s branch=%s", repo_id, rc.branch)
             elif not self._same_repo_config(current.cfg, rc):
-                if repo_id in self.active_repos:
-                    log.info("deferring repository update while task is active repo=%s", repo_id)
+                identity_changed = (
+                    current.cfg.url != rc.url or current.cfg.branch != rc.branch
+                )
+                running_old_identity = (
+                    identity_changed and self.state.repo_has_running_task(repo_id)
+                )
+                if repo_id in self.active_repos or running_old_identity:
+                    log.info(
+                        "deferring repository update while old-identity task is active repo=%s",
+                        repo_id,
+                    )
                     self._deferred_registry_sync = True
                 else:
+                    if identity_changed:
+                        reason = (
+                            "repository identity changed; queued work discovered under "
+                            "the previous URL/branch requires GPT review"
+                        )
+                        quarantined = self.state.quarantine_repo_nonrunning_work(
+                            repo_id, reason
+                        )
+                        for task_id in quarantined:
+                            self._task_specs.pop((repo_id, task_id), None)
+                        if quarantined:
+                            log.warning(
+                                "quarantined old-identity work repo=%s tasks=%s",
+                                repo_id,
+                                ",".join(quarantined),
+                            )
                     git = GitRepo(
                         self.cfg.controller.workspace_root / "repos" / rc.id,
                         rc.url,

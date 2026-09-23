@@ -75,6 +75,13 @@ recovery_plan = "<concrete recovery/backup/rollback plan>"
 Salamanda rejects tasks that do not acknowledge the exact active policy version/hash or that omit deterministic steps/evaluators.
 """
 
+def _registry_locked(method):
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 PROJECT_CONTEXT_TEMPLATE = """# PROJECT CONTEXT
 
 This file is project-specific and may be edited by the project owner or GPT.
@@ -323,6 +330,7 @@ class RepositoryRegistry:
         repo = self.effective().get(repo_id)
         return bool(repo and repo.enabled and repo.enforce_policy)
 
+    @_registry_locked
     def upsert(
         self,
         *,
@@ -366,6 +374,7 @@ class RepositoryRegistry:
         self._save_managed(repos, removed)
         return repo
 
+    @_registry_locked
     def set_enabled(self, repo_id: str, enabled: bool) -> ManagedRepo:
         effective = self.effective().get(repo_id)
         if effective is None:
@@ -381,6 +390,7 @@ class RepositoryRegistry:
             install_policy=effective.install_policy,
         )
 
+    @_registry_locked
     def request_scan(self, repo_id: str) -> ManagedRepo:
         effective = self.effective().get(repo_id)
         if effective is None:
@@ -403,6 +413,7 @@ class RepositoryRegistry:
         self._save_managed(repos)
         return repo
 
+    @_registry_locked
     def remove(self, repo_id: str) -> None:
         effective = self.effective()
         repos = self._load_managed()
@@ -522,30 +533,44 @@ class RepositoryRegistry:
                 return any(value == "--hard" or value.startswith("--hard=") for value in lower[1:])
         if exe.startswith("mkfs"):
             return True
+        if exe in {"command", "sudo", "doas", "nohup", "nice"}:
+            rest = list(args)
+            while rest and rest[0].startswith("-"):
+                rest.pop(0)
+            return RepositoryRegistry._argv_is_destructive(rest)
+        if exe == "env":
+            rest = list(args)
+            while rest and (rest[0].startswith("-") or "=" in rest[0]):
+                rest.pop(0)
+            return RepositoryRegistry._argv_is_destructive(rest)
         if exe in {"bash", "sh", "zsh", "dash"}:
             for i, value in enumerate(lower):
                 if value in {"-c", "--command"} and i + 1 < len(args):
+                    script = args[i + 1]
+                    # Shell syntax is too rich to safely normalize with shlex
+                    # alone (`true; rm -rf`, newlines, command wrappers, eval,
+                    # substitutions, etc.). Managed shell scripts that mention
+                    # a destructive command family therefore require explicit
+                    # destructive authorization. This intentionally favors a
+                    # safe false-positive over an authorization bypass.
+                    lowered_script = script.lower()
+                    destructive_words = (
+                        "rm ", "rm\t", "rm\n", "git clean", "git reset",
+                        "mkfs", "drop database", "truncate table",
+                    )
+                    if any(word in lowered_script for word in destructive_words):
+                        return True
                     try:
-                        tokens = shlex.split(args[i + 1])
+                        lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
+                        lexer.whitespace_split = True
+                        tokens = list(lexer)
                     except ValueError:
                         return True
-                    # Shell compound syntax is intentionally conservative: any
-                    # destructive token sequence requires explicit authorization.
-                    for separator in ("&&", ";", "||", "|"):
-                        if separator in tokens:
-                            chunks: list[list[str]] = []
-                            current: list[str] = []
-                            for token in tokens:
-                                if token == separator:
-                                    if current:
-                                        chunks.append(current)
-                                    current = []
-                                else:
-                                    current.append(token)
-                            if current:
-                                chunks.append(current)
-                            return any(RepositoryRegistry._argv_is_destructive(chunk) for chunk in chunks)
-                    return RepositoryRegistry._argv_is_destructive(tokens)
+                    return any(
+                        RepositoryRegistry._argv_is_destructive([token])
+                        for token in tokens
+                        if token not in {"&&", ";", "||", "|", "&", "(" , ")"}
+                    )
         joined = " ".join([exe, *lower])
         return "drop database" in joined or "truncate table" in joined
 

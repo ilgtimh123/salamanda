@@ -415,6 +415,13 @@ class StateDB:
                 UPDATE task_state
                 SET status='running',attempts=?,updated_at=?
                 WHERE repo_id=? AND task_id=? AND status=?
+                  AND (
+                      ? = 0
+                      OR NOT EXISTS (
+                          SELECT 1 FROM control_state
+                          WHERE key='scheduler_paused' AND value='1'
+                      )
+                  )
                 """,
                 (
                     next_attempt,
@@ -422,11 +429,43 @@ class StateDB:
                     repo_id,
                     task_id,
                     row["status"],
+                    1 if respect_scheduler_pause else 0,
                 ),
             )
             if cur.rowcount != 1:
                 return None
             return next_attempt
+
+    def repo_has_running_task(self, repo_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM task_state WHERE repo_id=? AND status='running' LIMIT 1",
+                (repo_id,),
+            ).fetchone()
+            return row is not None
+
+    def quarantine_repo_nonrunning_work(self, repo_id: str, reason: str) -> list[str]:
+        """Move old-identity runnable/publication rows to NEEDS_GPT atomically."""
+        now = time.time()
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                """
+                SELECT task_id FROM task_state
+                WHERE repo_id=? AND status IN ('pending','retry','publish_pending')
+                """,
+                (repo_id,),
+            ).fetchall()
+            task_ids = [str(row["task_id"]) for row in rows]
+            if task_ids:
+                self._conn.execute(
+                    """
+                    UPDATE task_state
+                    SET status='needs_gpt',last_error=?,updated_at=?
+                    WHERE repo_id=? AND status IN ('pending','retry','publish_pending')
+                    """,
+                    (reason, now, repo_id),
+                )
+            return task_ids
 
     def has_running_step(self, repo_id: str, task_id: str) -> bool:
         with self._lock:

@@ -202,6 +202,90 @@ class AuditHardeningTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_shell_destructive_detection_catches_attached_separators_and_wrappers(self):
+        cases = [
+            ("bash", "-c", "true; rm -rf cache"),
+            ("sh", "-c", "true\ncommand rm -rf cache"),
+            ("sudo", "rm", "-rf", "cache"),
+            ("command", "rm", "-r", "-f", "cache"),
+            ("env", "X=1", "rm", "-rf", "cache"),
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                self.assertTrue(RepositoryRegistry._argv_is_destructive(argv))
+
+    def test_pause_visibility_across_separate_state_connections(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.sqlite3"
+            scheduler = StateDB(path)
+            dashboard = StateDB(path)
+            try:
+                scheduler.upsert_discovered("r", "TASK-XDB", "h", "agent/TASK-XDB")
+                dashboard.set_scheduler_paused(True)
+                self.assertIsNone(
+                    scheduler.claim_task(
+                        "r", "TASK-XDB", 3, respect_scheduler_pause=True
+                    )
+                )
+                self.assertEqual(scheduler.get_task("r", "TASK-XDB").status, "pending")
+            finally:
+                scheduler.close()
+                dashboard.close()
+
+    def test_identity_change_quarantines_old_queued_work(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = Config(
+                controller=ControllerConfig(workspace_root=root / "ws"),
+                agent=AgentConfig(command=("true",)),
+                execution=ExecutionConfig(),
+                repos=(RepoConfig(id="demo", url="https://github.com/o/old.git", branch="main"),),
+            )
+            controller = Controller(cfg)
+            try:
+                controller.state.upsert_discovered("demo", "OLD-TASK", "h", "agent/OLD-TASK")
+                ids = controller.state.quarantine_repo_nonrunning_work(
+                    "demo", "identity changed"
+                )
+                self.assertEqual(ids, ["OLD-TASK"])
+                self.assertEqual(controller.state.get_task("demo", "OLD-TASK").status, "needs_gpt")
+            finally:
+                controller.close()
+
+    def test_final_health_publish_is_not_lost_on_stop(self):
+        import time
+        from salamanda.health import HealthMonitor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"; work.mkdir()
+            attempt = root / "attempt"; attempt.mkdir()
+            (work / "health.json").write_text(json.dumps({"progress": 1}), encoding="utf-8")
+            db = StateDB(root / "state.sqlite3")
+            seen = []
+            try:
+                db.upsert_discovered("r", "T-FINAL", "h", "agent/T-FINAL")
+                db.sync_steps("r", "T-FINAL", ("s",))
+                db.mark_step_running("r", "T-FINAL", "s", "unit")
+                spec = HealthSpec(
+                    path="health.json", stale_after_seconds=30,
+                    startup_grace_seconds=0, poll_seconds=0.05,
+                    progress_key="progress", total_key=None, phase_key=None,
+                    progress_stale_after_seconds=None, status_publish_seconds=100,
+                )
+                monitor = HealthMonitor(
+                    worktree=work, spec=spec, state=db, repo_id="r", task_id="T-FINAL",
+                    step_id="s", attempt_root=attempt, started_at=time.time(),
+                    publish_callback=lambda snapshot: seen.append(snapshot.observed_at),
+                )
+                monitor.start()
+                time.sleep(0.12)
+                before = len(seen)
+                monitor.stop()
+                self.assertGreaterEqual(len(seen), before + 1)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
