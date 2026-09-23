@@ -20,6 +20,22 @@ jobs:
           ref: fix/v0.6-audit-hardening
           fetch-depth: 0
 
+      - name: Repair patch-script quoting
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/apply_audit_hardening.py')
+          s = p.read_text(encoding='utf-8')
+          marker = 'append_test(\n    "tests/test_audit_hardening.py",\n'
+          pos = s.index(marker)
+          start = s.index("r'''", pos)
+          s = s[:start] + 'r"""' + s[start + 4:]
+          end_marker = "''',\n)\n\nprint(\"Audit hardening patch applied successfully\")"
+          end = s.index(end_marker, start)
+          s = s[:end] + '""",\n)\n\nprint("Audit hardening patch applied successfully")' + s[end + len(end_marker):]
+          p.write_text(s, encoding='utf-8')
+          PY
+
       - name: Apply audited fixes
         run: python3 scripts/apply_audit_hardening.py
 
@@ -36,6 +52,6 @@ jobs:
           fi
           git config user.name "Salamanda Audit Bot"
           git config user.email "salamanda-audit@localhost"
-          git add src tests
+          git add src tests scripts/apply_audit_hardening.py
           git commit -m "fix: harden v0.6 after adversarial audit"
           git push origin HEAD:fix/v0.6-audit-hardening
