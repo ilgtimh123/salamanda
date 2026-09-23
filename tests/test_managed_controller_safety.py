@@ -54,6 +54,24 @@ class ManagedControllerRepositoryLifecycleTests(unittest.TestCase):
             finally:
                 controller.close()
 
+    def test_deferred_disable_is_applied_immediately_after_active_task_clears(self):
+        with tempfile.TemporaryDirectory() as td:
+            controller = ManagedController(self._config(Path(td)))
+            try:
+                controller.active_repos.add("demo")
+                controller.registry.set_enabled("demo", False)
+                controller._sync_managed_repositories()
+
+                self.assertIn("demo", controller.repos)
+                self.assertTrue(controller._deferred_registry_sync)
+
+                controller.active_repos.discard("demo")
+                controller._sync_managed_repositories()
+                self.assertNotIn("demo", controller.repos)
+                self.assertFalse(controller._deferred_registry_sync)
+            finally:
+                controller.close()
+
 
 if __name__ == "__main__":
     unittest.main()
