@@ -7,7 +7,7 @@ import time
 
 from .config import Config
 from .dashboard import _age
-from .repository_manager import ManagedRepo, RepositoryRegistry
+from .repository_manager import ManagedRepo, REPO_ID_RE, RepositoryRegistry
 from .state import StateDB
 from .webapp import create_app as create_base_app
 
@@ -87,6 +87,7 @@ def create_app(cfg: Config):
         from fastapi import HTTPException, Request
         from fastapi.responses import HTMLResponse
         from fastapi.templating import Jinja2Templates
+        from starlette.concurrency import run_in_threadpool
     except ImportError as exc:
         raise RuntimeError("Dashboard dependencies are not installed. Run: pip install '.[dashboard]'") from exc
 
@@ -103,6 +104,62 @@ def create_app(cfg: Config):
                 status_code=403,
                 detail="repository mutation rejected: use the same dashboard origin or X-Salamanda-Control: 1",
             )
+
+    async def read_json_object(request: Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="request body must be valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="request JSON body must be an object")
+        return payload
+
+    def activate_sync(payload: dict[str, Any]) -> dict[str, Any]:
+        remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
+        repo_id = str(payload.get("id") or remote["id"]).strip()
+        if not REPO_ID_RE.fullmatch(repo_id):
+            raise ValueError(f"unsafe repository id: {repo_id!r}")
+        branch = str(payload.get("branch") or remote["branch"]).strip()
+        enforce_policy = _json_bool(payload, "enforce_policy", True)
+        install_policy = _json_bool(payload, "install_policy", True)
+        poll_raw = payload.get("poll_seconds")
+        poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
+        if poll_seconds is not None and not 5 <= poll_seconds <= 86400:
+            raise ValueError("poll_seconds must be between 5 and 86400")
+        task_glob = _safe_task_glob(payload.get("task_glob"))
+
+        candidate = ManagedRepo(
+            id=repo_id,
+            url=remote["url"],
+            branch=branch,
+            enabled=True,
+            poll_seconds=poll_seconds,
+            task_glob=task_glob,
+            enforce_policy=enforce_policy,
+            install_policy=install_policy,
+            scan_requested_at=time.time(),
+            updated_at=time.time(),
+        )
+        policy_result = None
+        with mutation_lock:
+            if install_policy:
+                policy_result = registry.install_policy_to_remote(candidate)
+            repo = registry.upsert(
+                repo_id=candidate.id,
+                url=candidate.url,
+                branch=candidate.branch,
+                enabled=True,
+                poll_seconds=candidate.poll_seconds,
+                task_glob=candidate.task_glob,
+                enforce_policy=candidate.enforce_policy,
+                install_policy=candidate.install_policy,
+            )
+            registry.request_scan(repo.id)
+        return {
+            "ok": True,
+            "repository": repo.__dict__,
+            "policy": policy_result,
+        }
 
     @app.get("/repositories", response_class=HTMLResponse)
     def repositories_page(request: Request):
@@ -127,60 +184,23 @@ def create_app(cfg: Config):
     @app.post("/api/repositories/validate")
     async def validate_repository(request: Request):
         require_control(request)
-        payload = await request.json()
+        payload = await read_json_object(request)
         try:
-            return {"ok": True, **registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))}
+            remote = await run_in_threadpool(
+                registry.validate_remote,
+                str(payload.get("url", "")),
+                payload.get("branch"),
+            )
+            return {"ok": True, **remote}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/repositories/activate")
     async def activate_repository(request: Request):
         require_control(request)
-        payload = await request.json()
+        payload = await read_json_object(request)
         try:
-            remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
-            repo_id = str(payload.get("id") or remote["id"]).strip()
-            branch = str(payload.get("branch") or remote["branch"]).strip()
-            enforce_policy = _json_bool(payload, "enforce_policy", True)
-            install_policy = _json_bool(payload, "install_policy", True)
-            poll_raw = payload.get("poll_seconds")
-            poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
-            if poll_seconds is not None and not 5 <= poll_seconds <= 86400:
-                raise ValueError("poll_seconds must be between 5 and 86400")
-            task_glob = _safe_task_glob(payload.get("task_glob"))
-
-            candidate = ManagedRepo(
-                id=repo_id,
-                url=remote["url"],
-                branch=branch,
-                enabled=True,
-                poll_seconds=poll_seconds,
-                task_glob=task_glob,
-                enforce_policy=enforce_policy,
-                install_policy=install_policy,
-                scan_requested_at=time.time(),
-                updated_at=time.time(),
-            )
-            policy_result = None
-            with mutation_lock:
-                if install_policy:
-                    policy_result = registry.install_policy_to_remote(candidate)
-                repo = registry.upsert(
-                    repo_id=candidate.id,
-                    url=candidate.url,
-                    branch=candidate.branch,
-                    enabled=True,
-                    poll_seconds=candidate.poll_seconds,
-                    task_glob=candidate.task_glob,
-                    enforce_policy=candidate.enforce_policy,
-                    install_policy=candidate.install_policy,
-                )
-                registry.request_scan(repo.id)
-            return {
-                "ok": True,
-                "repository": repo.__dict__,
-                "policy": policy_result,
-            }
+            return await run_in_threadpool(activate_sync, payload)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -219,8 +239,9 @@ def create_app(cfg: Config):
         if repo is None:
             raise HTTPException(status_code=404, detail="repository not found")
         try:
-            result = registry.install_policy_to_remote(repo)
-            registry.request_scan(repo_id)
+            with mutation_lock:
+                result = registry.install_policy_to_remote(repo)
+                registry.request_scan(repo_id)
             return {"ok": True, "policy": result}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
