@@ -115,6 +115,55 @@ class RepositoryManagerTests(unittest.TestCase):
             self.assertFalse(registry.effective()["demo"].enabled)
             self.assertEqual(registry.effective_configs(), ())
 
+    def test_remove_bootstrap_repo_disappears_and_reactivation_clears_tombstone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bootstrap = (
+                RepoConfig(id="demo", url="https://github.com/example/demo.git", branch="main"),
+            )
+            clone = root / "repos" / "demo"
+            clone.mkdir(parents=True)
+            marker = clone / "keep.txt"
+            marker.write_text("keep", encoding="utf-8")
+
+            registry = RepositoryRegistry(root, bootstrap)
+            self.assertIn("demo", registry.effective())
+
+            registry.remove("demo")
+            self.assertNotIn("demo", registry.effective())
+            self.assertIsNone(registry.get("demo"))
+            self.assertEqual(registry.effective_configs(), ())
+            self.assertTrue(marker.exists(), "Remove must not delete the local clone")
+
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/demo.git",
+                branch="main",
+                enabled=True,
+                enforce_policy=True,
+                install_policy=True,
+            )
+            self.assertIn("demo", registry.effective())
+            self.assertTrue(registry.effective()["demo"].enabled)
+            self.assertTrue(registry.policy_required("demo"))
+
+    def test_remove_nonbootstrap_managed_repo_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = RepositoryRegistry(Path(tmp))
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/demo.git",
+                branch="main",
+                enabled=True,
+                enforce_policy=True,
+                install_policy=True,
+            )
+            self.assertIn("demo", registry.effective())
+            registry.remove("demo")
+            self.assertNotIn("demo", registry.effective())
+            with self.assertRaises(KeyError):
+                registry.remove("demo")
+
     def test_policy_acknowledgement_is_enforced(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
