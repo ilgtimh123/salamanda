@@ -6,7 +6,7 @@ import logging
 import os
 
 from .config import default_config_path, load_config
-from .controller import Controller
+from .managed_controller import ManagedController
 from .state import StateDB
 
 
@@ -42,17 +42,18 @@ def main() -> int:
         return 0
 
     if args.command == "web":
-        from .webapp import run_dashboard
+        from .webapp_v06 import run_dashboard
         run_dashboard(cfg, host=args.host, port=args.port)
         return 0
 
-    controller = Controller(cfg)
+    controller = ManagedController(cfg)
     if args.command == "run":
         controller.run_forever()
     elif args.command == "once":
         controller.run_once()
     elif args.command == "scan":
         try:
+            controller._sync_managed_repositories()
             controller.scan_all()
         finally:
             controller.close()
