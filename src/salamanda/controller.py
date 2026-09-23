@@ -28,7 +28,7 @@ class RepoRuntime:
 
 
 class Controller:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, *, allow_empty_repos: bool = False):
         self.cfg = cfg
         root = cfg.controller.workspace_root
         root.mkdir(parents=True, exist_ok=True)
@@ -66,7 +66,7 @@ class Controller:
         self._lock = threading.RLock()
 
         enabled = [r for r in cfg.repos if r.enabled]
-        if not enabled:
+        if not enabled and not allow_empty_repos:
             raise ValueError("no enabled repositories")
         now = time.monotonic()
         interval = cfg.controller.stagger_seconds
@@ -283,6 +283,7 @@ class Controller:
                         row.repo_id,
                         row.task_id,
                         self.cfg.controller.max_attempts,
+                        respect_scheduler_pause=True,
                     )
                     if claimed is None:
                         continue

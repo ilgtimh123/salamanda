@@ -350,6 +350,12 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
                 dict.fromkeys(int(code) for code in codes_raw)
             )
 
+        idempotent_raw = item.get("idempotent", False)
+        if not isinstance(idempotent_raw, bool):
+            raise ValueError(
+                f"{path}: step {step_id!r} idempotent must be a TOML boolean"
+            )
+
         items.append(
             StepSpec(
                 id=step_id,
@@ -359,7 +365,7 @@ def _parse_steps(path: Path, raw: Any) -> tuple[StepSpec, ...]:
                 resource_group=resource_group,
                 profile=profile,
                 timeout_minutes=timeout,
-                idempotent=bool(item.get("idempotent", False)),
+                idempotent=idempotent_raw,
                 max_attempts=max_attempts,
                 retry_delay_seconds=retry_delay_seconds,
                 success_exit_codes=success_exit_codes,

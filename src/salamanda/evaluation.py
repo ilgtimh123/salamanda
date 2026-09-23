@@ -269,7 +269,27 @@ def _evaluate_one(worktree: Path, spec: EvaluatorSpec) -> EvaluationResult:
         pattern_path = Path(pattern)
         if pattern_path.is_absolute() or ".." in pattern_path.parts:
             raise ValueError(f"unsafe evaluator glob: {pattern!r}")
-        count = sum(1 for item in worktree.glob(pattern) if item.exists())
+        root = worktree.resolve()
+        count = 0
+        escaped = 0
+        for item in worktree.glob(pattern):
+            if not item.exists():
+                continue
+            try:
+                resolved = item.resolve()
+            except OSError:
+                escaped += 1
+                continue
+            if resolved != root and root not in resolved.parents:
+                escaped += 1
+                continue
+            count += 1
+        if escaped:
+            return _unknown(
+                spec,
+                f"{pattern}: {escaped} match(es) escape the worktree",
+                {"pattern": pattern, "escaped_matches": escaped},
+            )
         min_count = int(cfg.get("min_count", 0))
         max_count = cfg.get("max_count")
         passed = count >= min_count and (
@@ -332,9 +352,16 @@ def _evaluate_one(worktree: Path, spec: EvaluatorSpec) -> EvaluationResult:
                 {"path": str(cfg["path"])},
             )
         hasher = sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                hasher.update(chunk)
+        try:
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+        except OSError as exc:
+            return _unknown(
+                spec,
+                f"{cfg['path']}: cannot read file for SHA-256: {exc}",
+                {"path": str(cfg["path"])},
+            )
         digest = hasher.hexdigest()
         expected = str(cfg["expected"]).lower()
         return _outcome(

@@ -383,9 +383,17 @@ class StateDB:
         repo_id: str,
         task_id: str,
         max_attempts: int,
+        *,
+        respect_scheduler_pause: bool = False,
     ) -> int | None:
         """Atomically claim pending/retry work before it enters the thread pool."""
         with self._lock, self._conn:
+            if respect_scheduler_pause:
+                paused = self._conn.execute(
+                    "SELECT value FROM control_state WHERE key='scheduler_paused'"
+                ).fetchone()
+                if paused is not None and str(paused["value"]) == "1":
+                    return None
             row = self._conn.execute(
                 """
                 SELECT status,attempts

@@ -20,8 +20,9 @@ class ManagedController(Controller):
         self.base_cfg = cfg
         self.registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
         merged = replace(cfg, repos=self.registry.effective_configs())
-        super().__init__(merged)
+        super().__init__(merged, allow_empty_repos=True)
         self._registry_revision = self.registry.revision()
+        self._deferred_registry_sync = False
         self._scan_requests: dict[str, float] = {
             repo_id: repo.scan_requested_at
             for repo_id, repo in self.registry.effective().items()
@@ -40,9 +41,10 @@ class ManagedController(Controller):
 
     def _sync_managed_repositories(self) -> None:
         revision = self.registry.revision()
-        if revision == self._registry_revision:
+        if revision == self._registry_revision and not self._deferred_registry_sync:
             return
         self._registry_revision = revision
+        self._deferred_registry_sync = False
         effective = self.registry.effective()
         desired = {
             repo_id: repo.to_repo_config()
@@ -56,6 +58,7 @@ class ManagedController(Controller):
                 continue
             if repo_id in self.active_repos:
                 log.info("deferring repository removal while task is active repo=%s", repo_id)
+                self._deferred_registry_sync = True
                 continue
             self.repos.pop(repo_id, None)
             log.info("repository disabled/removed repo=%s", repo_id)
@@ -74,6 +77,7 @@ class ManagedController(Controller):
             elif not self._same_repo_config(current.cfg, rc):
                 if repo_id in self.active_repos:
                     log.info("deferring repository update while task is active repo=%s", repo_id)
+                    self._deferred_registry_sync = True
                 else:
                     git = GitRepo(
                         self.cfg.controller.workspace_root / "repos" / rc.id,
@@ -81,6 +85,7 @@ class ManagedController(Controller):
                         rc.branch,
                         self.cfg.controller.git_fetch_timeout_seconds,
                     )
+                    git.reconfigure_origin()
                     self.repos[repo_id] = RepoRuntime(rc, git, now)
                     log.info("repository hot-updated repo=%s branch=%s", repo_id, rc.branch)
 
@@ -98,6 +103,7 @@ class ManagedController(Controller):
             accepted = 0
             rejected = 0
             for path in files:
+                task = None
                 try:
                     task = parse_task(path)
                     if not task.is_pending:
@@ -131,6 +137,25 @@ class ManagedController(Controller):
                     accepted += 1
                 except Exception as exc:
                     rejected += 1
+                    # If policy enforcement was enabled after this task had
+                    # already been discovered, quarantine the old runnable row
+                    # and cached specification so dispatch cannot bypass policy.
+                    try:
+                        task_id = task.id  # type: ignore[name-defined]
+                    except Exception:
+                        task_id = None
+                    if task_id and self.registry.policy_required(rr.cfg.id):
+                        try:
+                            row = self.state.get_task(rr.cfg.id, task_id)
+                            if row.status in {"pending", "retry"}:
+                                self.state.mark_needs_gpt(
+                                    rr.cfg.id,
+                                    task_id,
+                                    f"policy validation rejected queued task: {exc}",
+                                )
+                        except KeyError:
+                            pass
+                        self._task_specs.pop((rr.cfg.id, task_id), None)
                     log.error("%s: rejected task %s: %s", rr.cfg.id, path, exc)
             log.info(
                 "scan repo=%s sha=%s tasks=%d accepted=%d rejected=%d",

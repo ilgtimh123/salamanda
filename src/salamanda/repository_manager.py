@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 import json
+import shlex
 import os
 import re
 import shutil
@@ -106,6 +107,7 @@ class ManagedRepo:
     task_glob: str = ".agent/tasks/*.md"
     enforce_policy: bool = True
     install_policy: bool = True
+    agent_command: tuple[str, ...] | None = None
     scan_requested_at: float = 0.0
     updated_at: float = 0.0
 
@@ -117,7 +119,7 @@ class ManagedRepo:
             enabled=self.enabled,
             poll_seconds=self.poll_seconds,
             task_glob=self.task_glob,
-            agent_command=None,
+            agent_command=self.agent_command,
         )
 
 
@@ -147,6 +149,10 @@ class RepositoryRegistry:
         if len(parts) != 2:
             raise ValueError("repository URL must identify exactly one GitHub repository")
         owner, repo = parts
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+(?:\.git)?", repo
+        ):
+            raise ValueError("repository owner/name contains unsupported characters")
         if repo.endswith(".git"):
             repo = repo[:-4]
         if not owner or not repo:
@@ -189,6 +195,15 @@ class RepositoryRegistry:
             elif line.endswith("\tHEAD") and not line.startswith("ref:"):
                 head_sha = line.split("\t", 1)[0]
         chosen = (branch or default_branch or "main").strip()
+        check = subprocess.run(
+            ["git", "check-ref-format", "--branch", chosen],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        if check.returncode != 0:
+            raise ValueError(f"unsafe or invalid branch name: {chosen!r}")
         if branch:
             branch_output = self._run(["git", "ls-remote", "--heads", url, chosen], timeout=60)
             if not branch_output.strip():
@@ -224,6 +239,12 @@ class RepositoryRegistry:
                     task_glob=str(item.get("task_glob", ".agent/tasks/*.md")),
                     enforce_policy=bool(item.get("enforce_policy", True)),
                     install_policy=bool(item.get("install_policy", True)),
+                    agent_command=(
+                        tuple(str(value) for value in item["agent_command"])
+                        if isinstance(item.get("agent_command"), list)
+                        and all(isinstance(value, str) for value in item["agent_command"])
+                        else None
+                    ),
                     scan_requested_at=float(item.get("scan_requested_at", 0.0)),
                     updated_at=float(item.get("updated_at", 0.0)),
                 )
@@ -281,6 +302,7 @@ class RepositoryRegistry:
                 task_glob=repo.task_glob,
                 enforce_policy=False,
                 install_policy=False,
+                agent_command=repo.agent_command,
                 updated_at=0.0,
             )
             for repo in self.bootstrap
@@ -321,6 +343,12 @@ class RepositoryRegistry:
         removed = self._load_removed()
         removed.discard(repo_id)
         previous = repos.get(repo_id)
+        bootstrap = next((item for item in self.bootstrap if item.id == repo_id), None)
+        inherited_agent_command = (
+            previous.agent_command
+            if previous is not None
+            else (bootstrap.agent_command if bootstrap is not None else None)
+        )
         repo = ManagedRepo(
             id=repo_id,
             url=normalized,
@@ -330,6 +358,7 @@ class RepositoryRegistry:
             task_glob=task_glob or ".agent/tasks/*.md",
             enforce_policy=enforce_policy,
             install_policy=install_policy,
+            agent_command=inherited_agent_command,
             scan_requested_at=(previous.scan_requested_at if previous else time.time()),
             updated_at=time.time(),
         )
@@ -366,6 +395,7 @@ class RepositoryRegistry:
             task_glob=effective.task_glob,
             enforce_policy=effective.enforce_policy,
             install_policy=effective.install_policy,
+            agent_command=effective.agent_command,
             scan_requested_at=time.time(),
             updated_at=time.time(),
         )
@@ -467,6 +497,58 @@ class RepositoryRegistry:
             commit = self._run(["git", "rev-parse", "HEAD"], cwd=root).strip()
             return {"changed": changed, "commit": commit, "sha256": self.policy_hash}
 
+    @staticmethod
+    def _argv_is_destructive(argv: tuple[str, ...] | list[str]) -> bool:
+        if not argv:
+            return False
+        exe = Path(str(argv[0])).name.lower()
+        args = [str(value) for value in argv[1:]]
+        lower = [value.lower() for value in args]
+
+        if exe == "rm":
+            flags = "".join(value[1:] for value in lower if value.startswith("-") and not value.startswith("--"))
+            recursive = "r" in flags or "R" in flags or any(
+                value in {"--recursive"} for value in lower
+            )
+            force = "f" in flags or any(value == "--force" for value in lower)
+            return recursive and force
+        if exe == "git" and lower:
+            if lower[0] == "clean":
+                flags = lower[1:]
+                has_force = any(value in {"-f", "--force"} or (value.startswith("-") and "f" in value[1:]) for value in flags)
+                has_delete = any(value in {"-d", "--dirs"} or (value.startswith("-") and "d" in value[1:]) for value in flags)
+                return has_force and has_delete
+            if lower[0] == "reset":
+                return any(value == "--hard" or value.startswith("--hard=") for value in lower[1:])
+        if exe.startswith("mkfs"):
+            return True
+        if exe in {"bash", "sh", "zsh", "dash"}:
+            for i, value in enumerate(lower):
+                if value in {"-c", "--command"} and i + 1 < len(args):
+                    try:
+                        tokens = shlex.split(args[i + 1])
+                    except ValueError:
+                        return True
+                    # Shell compound syntax is intentionally conservative: any
+                    # destructive token sequence requires explicit authorization.
+                    for separator in ("&&", ";", "||", "|"):
+                        if separator in tokens:
+                            chunks: list[list[str]] = []
+                            current: list[str] = []
+                            for token in tokens:
+                                if token == separator:
+                                    if current:
+                                        chunks.append(current)
+                                    current = []
+                                else:
+                                    current.append(token)
+                            if current:
+                                chunks.append(current)
+                            return any(RepositoryRegistry._argv_is_destructive(chunk) for chunk in chunks)
+                    return RepositoryRegistry._argv_is_destructive(tokens)
+        joined = " ".join([exe, *lower])
+        return "drop database" in joined or "truncate table" in joined
+
     def validate_task_policy(self, repo_id: str, repo_root: Path, task_path: Path, task: Any) -> None:
         if not self.policy_required(repo_id):
             return
@@ -494,6 +576,28 @@ class RepositoryRegistry:
             raise ValueError("task policy.sha256 does not match the active Salamanda policy")
         if policy.get("acknowledged") is not True:
             raise ValueError("task policy.acknowledged must be true")
+        if getattr(task, "test_commands", ()):
+            raise ValueError(
+                "managed tasks may not use shell test_commands; express validation as explicit steps and evaluators"
+            )
+        raw_steps = meta.get("steps")
+        if not isinstance(raw_steps, list):
+            raise ValueError("managed tasks must declare [[steps]] explicitly")
+        required_step_keys = {
+            "id", "argv", "cwd", "resource_group", "timeout_minutes",
+            "idempotent", "max_attempts", "success_exit_codes",
+        }
+        for index, raw_step in enumerate(raw_steps):
+            if not isinstance(raw_step, dict):
+                raise ValueError(f"managed steps[{index}] must be a TOML table")
+            missing = sorted(required_step_keys - set(raw_step))
+            if missing:
+                raise ValueError(
+                    f"managed step {raw_step.get('id', index)!r} must explicitly declare: "
+                    + ", ".join(missing)
+                )
+            if int(raw_step.get("max_attempts", 1)) > 1 and "retry_delay_seconds" not in raw_step:
+                raise ValueError("managed retryable steps must explicitly declare retry_delay_seconds")
         if not getattr(task, "steps", ()):
             raise ValueError("managed tasks must use explicit [[steps]]; legacy agent mode is not allowed")
         if not getattr(task, "evaluators", ()):
@@ -502,17 +606,9 @@ class RepositoryRegistry:
         if not allowed or allowed == ("**",) or "**" in allowed:
             raise ValueError("managed tasks must use explicit allowed_paths; unrestricted '**' is not allowed")
 
-        destructive_patterns = (
-            "rm -rf",
-            "git clean -fd",
-            "git clean -df",
-            "git reset --hard",
-            "mkfs",
-            "drop database",
-            "truncate table",
+        destructive = any(
+            self._argv_is_destructive(step.argv) for step in task.steps
         )
-        joined = "\n".join(" ".join(step.argv).lower() for step in task.steps)
-        destructive = any(pattern in joined for pattern in destructive_patterns)
         if destructive:
             authorized = policy.get("destructive_authorized") is True
             recovery = str(policy.get("recovery_plan", "")).strip()

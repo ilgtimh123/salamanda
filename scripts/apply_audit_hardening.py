@@ -340,7 +340,7 @@ edit(
 # ---------------------------------------------------------------------------
 append_test(
     "tests/test_audit_hardening.py",
-    r'''from __future__ import annotations
+    r"""from __future__ import annotations
 
 from pathlib import Path
 import json
@@ -505,7 +505,7 @@ class AuditHardeningTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-''',
+""",
 )
 
 print("Audit hardening patch applied successfully")

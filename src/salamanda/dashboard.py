@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import json
 import os
 import re
@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 
-from .config import Config
+from .config import Config, RepoConfig
 from .state import StateDB
 from .task_store import TaskStore
 
@@ -88,6 +88,12 @@ class CpuSampler:
 @dataclass
 class DashboardData:
     cfg: Config
+    repo_provider: Callable[[], tuple[RepoConfig, ...]] | None = None
+
+    def repo_configs(self) -> tuple[RepoConfig, ...]:
+        if self.repo_provider is not None:
+            return tuple(self.repo_provider())
+        return self.cfg.repos
 
     def __post_init__(self) -> None:
         self.workspace = self.cfg.controller.workspace_root
@@ -224,9 +230,14 @@ class DashboardData:
     def _is_attention(task: dict[str, Any]) -> bool:
         if task["status"] in {"needs_gpt", "failed", "spec_conflict"}:
             return True
+        if task.get("status") != "running":
+            return False
         return any(
-            step.get("health_status") in {"STALLED", "UNKNOWN"}
-            or step.get("progress_status") == "REGRESSED"
+            step.get("status") == "running"
+            and (
+                step.get("health_status") in {"STALLED", "UNKNOWN"}
+                or step.get("progress_status") == "REGRESSED"
+            )
             for step in task.get("steps", [])
         )
 
@@ -265,11 +276,16 @@ class DashboardData:
         queued = [task for task in tasks if task["status"] in {"pending", "retry"}]
         stalled = [
             task for task in tasks
-            if any(step.get("health_status") == "STALLED" for step in task.get("steps", []))
+            if task.get("status") == "running"
+            and any(
+                step.get("status") == "running"
+                and step.get("health_status") == "STALLED"
+                for step in task.get("steps", [])
+            )
         ]
 
         repo_rows = []
-        for repo_cfg in self.cfg.repos:
+        for repo_cfg in self.repo_configs():
             repo_tasks = [t for t in tasks if t["repo_id"] == repo_cfg.id]
             repo_state = next((r for r in model["repos"] if r["repo_id"] == repo_cfg.id), {})
             repo_rows.append({

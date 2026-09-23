@@ -66,6 +66,21 @@ def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]
     return rows
 
 
+def _json_bool(payload: dict[str, Any], key: str, default: bool) -> bool:
+    value = payload.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a JSON boolean")
+    return value
+
+
+def _safe_task_glob(value: Any) -> str:
+    glob = str(value or ".agent/tasks/*.md").strip()
+    candidate = Path(glob)
+    if candidate.is_absolute() or ".." in candidate.parts or not glob:
+        raise ValueError("task_glob must be a safe relative glob")
+    return glob
+
+
 def create_app(cfg: Config):
     try:
         from fastapi import HTTPException, Request
@@ -77,6 +92,7 @@ def create_app(cfg: Config):
     app = create_base_app(cfg)
     app.version = "0.6.0"
     registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
+    app.state.dashboard.repo_provider = registry.effective_configs
     templates = Jinja2Templates(directory=str(Path(__file__).with_name("web") / "templates"))
 
     def require_control(request: Request) -> None:
@@ -123,10 +139,13 @@ def create_app(cfg: Config):
             remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
             repo_id = str(payload.get("id") or remote["id"]).strip()
             branch = str(payload.get("branch") or remote["branch"]).strip()
-            enforce_policy = bool(payload.get("enforce_policy", True))
-            install_policy = bool(payload.get("install_policy", True))
+            enforce_policy = _json_bool(payload, "enforce_policy", True)
+            install_policy = _json_bool(payload, "install_policy", True)
             poll_raw = payload.get("poll_seconds")
             poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
+            if poll_seconds is not None and not 5 <= poll_seconds <= 86400:
+                raise ValueError("poll_seconds must be between 5 and 86400")
+            task_glob = _safe_task_glob(payload.get("task_glob"))
 
             candidate = ManagedRepo(
                 id=repo_id,
@@ -134,7 +153,7 @@ def create_app(cfg: Config):
                 branch=branch,
                 enabled=True,
                 poll_seconds=poll_seconds,
-                task_glob=str(payload.get("task_glob") or ".agent/tasks/*.md"),
+                task_glob=task_glob,
                 enforce_policy=enforce_policy,
                 install_policy=install_policy,
                 scan_requested_at=time.time(),
@@ -211,7 +230,7 @@ def create_app(cfg: Config):
             return {
                 "ok": True,
                 "local_clone_retained": True,
-                "message": "Repository removed/disabled from Salamanda. Local clone was retained.",
+                "message": "Repository removed from Salamanda management. Local clone was retained.",
             }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="repository not found") from exc

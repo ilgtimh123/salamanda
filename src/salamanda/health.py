@@ -26,6 +26,7 @@ class HealthSnapshot:
     percent: float | None
     phase: str | None
     last_progress_change_at: float | None
+    progress_high_water: float | int | None
     reason: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,6 +93,8 @@ def sample_health(
     previous = _previous_dict(previous_json)
     previous_progress = previous.get("progress")
     previous_change = previous.get("last_progress_change_at")
+    previous_high_water = previous.get("progress_high_water", previous_progress)
+    high_water = _numeric(previous_high_water)
 
     if not path.is_file():
         age = max(0.0, now - started_at)
@@ -111,6 +114,7 @@ def sample_health(
             last_progress_change_at=(
                 float(previous_change) if isinstance(previous_change, (int, float)) else None
             ),
+            progress_high_water=high_water,
             reason=(
                 "health file not created yet"
                 if starting
@@ -160,15 +164,18 @@ def sample_health(
         if spec.progress_key is not None:
             if progress is None:
                 progress_status = "UNKNOWN"
-            elif previous_progress is None:
+            elif high_water is None:
                 progress_status = "OBSERVED"
+                high_water = progress
                 last_change = now
-            elif (
-                isinstance(previous_progress, (int, float))
-                and progress < previous_progress
-            ):
+            elif progress < high_water:
                 progress_status = "REGRESSED"
+            elif progress > high_water:
+                progress_status = "ADVANCING"
+                high_water = progress
+                last_change = now
             elif progress != previous_progress:
+                # Recovered to the previous high-water mark.
                 progress_status = "ADVANCING"
                 last_change = now
             else:
@@ -228,6 +235,7 @@ def sample_health(
         percent=percent,
         phase=phase,
         last_progress_change_at=last_change,
+        progress_high_water=high_water,
         reason=reason,
     )
 
