@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import patch
 import json
 import tempfile
 import textwrap
@@ -6,7 +7,7 @@ import unittest
 
 from salamanda.config import load_config
 from salamanda.dashboard import DashboardData
-from salamanda.webapp import create_app
+from salamanda.webapp import _control_request_allowed, create_app
 
 
 class DashboardTests(unittest.TestCase):
@@ -119,6 +120,60 @@ class DashboardTests(unittest.TestCase):
             }:
                 self.assertIn(required, paths)
             app.state.dashboard.close()
+
+    def test_control_origin_policy(self):
+        self.assertTrue(_control_request_allowed({
+            "host": "127.0.0.1:8765",
+            "origin": "http://127.0.0.1:8765",
+        }))
+        self.assertFalse(_control_request_allowed({
+            "host": "127.0.0.1:8765",
+            "origin": "https://evil.example",
+        }))
+        self.assertFalse(_control_request_allowed({"host": "127.0.0.1:8765"}))
+        self.assertTrue(_control_request_allowed({
+            "host": "127.0.0.1:8765",
+            "x-salamanda-control": "1",
+        }))
+
+    def test_http_control_guard_and_trusted_host(self):
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            "os.environ",
+            {"SALAMANDA_WEB_ALLOWED_HOSTS": "testserver,127.0.0.1,localhost"},
+        ):
+            root = Path(td)
+            app = create_app(self._config(root))
+            with TestClient(app) as client:
+                self.assertEqual(client.get("/").status_code, 200)
+                self.assertEqual(
+                    client.get("/", headers={"host": "evil.example"}).status_code,
+                    400,
+                )
+                self.assertEqual(
+                    client.post("/api/control/scheduler/pause").status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.post(
+                        "/api/control/scheduler/pause",
+                        headers={"origin": "https://evil.example"},
+                    ).status_code,
+                    403,
+                )
+                allowed = client.post(
+                    "/api/control/scheduler/pause",
+                    headers={"origin": "http://testserver"},
+                )
+                self.assertEqual(allowed.status_code, 200)
+                self.assertTrue(allowed.json()["scheduler_paused"])
+                resumed = client.post(
+                    "/api/control/scheduler/resume",
+                    headers={"x-salamanda-control": "1"},
+                )
+                self.assertEqual(resumed.status_code, 200)
+                self.assertFalse(resumed.json()["scheduler_paused"])
 
 
 if __name__ == "__main__":
