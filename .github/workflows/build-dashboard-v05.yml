@@ -25,7 +25,9 @@ jobs:
           fetch-depth: 0
 
       - name: Apply deterministic patch
-        run: python3 tools/apply_dashboard_v05.py
+        run: |
+          python3 tools/apply_dashboard_v05.py
+          python3 tools/fix_dashboard_v05.py
 
       - name: Install dashboard test environment
         run: |
@@ -43,7 +45,7 @@ jobs:
         run: .dashboard-v05-venv/bin/python -m unittest discover -s tests -v
 
       - name: Remove one-shot builder
-        run: rm -f tools/apply_dashboard_v05.py .github/workflows/build-dashboard-v05.yml
+        run: rm -f tools/apply_dashboard_v05.py tools/fix_dashboard_v05.py .github/workflows/build-dashboard-v05.yml
 
       - name: Commit implementation
         run: |
