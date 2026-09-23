@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Salamanda{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-page="{{ page or '' }}" {% block body_attrs %}{% endblock %}>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">S</span><div><strong>Salamanda</strong><small>Control Center</small></div></div>
+    <nav>
+      <a class="{{ 'active' if page == 'overview' else '' }}" href="/">Overview</a>
+      <a class="{{ 'active' if page == 'tasks' else '' }}" href="/tasks">Tasks</a>
+      <a class="{{ 'active' if page == 'attention' else '' }}" href="/attention">Attention</a>
+      <a href="/api/gpt/summary" target="_blank">GPT Summary ↗</a>
+    </nav>
+    <div class="sidebar-footer"><span id="live-dot" class="dot"></span><span id="live-text">Live</span></div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div>{% block heading %}<h1>Salamanda</h1>{% endblock %}</div>
+      <div class="top-actions">{% block actions %}{% endblock %}</div>
+    </header>
+    {% block content %}{% endblock %}
+  </main>
+  <script src="/static/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

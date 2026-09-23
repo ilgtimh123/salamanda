@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Attention · Salamanda{% endblock %}
+{% block heading %}<div><h1>Attention</h1><p>Jobs that need inspection or GPT reasoning.</p></div>{% endblock %}
+{% block content %}
+  <section class="attention-list">
+  {% for task in tasks %}<a class="card attention-item" href="/tasks/{{ task.repo_id }}/{{ task.task_id }}"><div><span class="badge {{ task.status }}">{{ task.status }}</span><h2>{{ task.task_id }}</h2><small>{{ task.repo_id }}</small></div><div><strong>{{ task.health_status or task.status }}</strong><p>{{ task.health_reason or task.last_error or 'Review required' }}</p></div></a>{% else %}<div class="card empty">Nothing requires attention.</div>{% endfor %}
+  </section>
+{% endblock %}

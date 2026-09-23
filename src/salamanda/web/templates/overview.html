@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Overview · Salamanda{% endblock %}
+{% block heading %}<div><h1>Overview</h1><p>Execution, health and queue state across all repositories.</p></div>{% endblock %}
+{% block actions %}
+  {% if model.scheduler_paused %}
+  <form method="post" action="/control/scheduler/resume"><button class="button good">Resume scheduler</button></form>
+  {% else %}
+  <form method="post" action="/control/scheduler/pause"><button class="button warn">Pause new dispatch</button></form>
+  {% endif %}
+{% endblock %}
+{% block content %}
+  {% if model.scheduler_paused %}<div class="banner warning">Scheduler paused — running/recovery/publication work continues, but no new queued task will start.</div>{% endif %}
+  <section class="cards">
+    <div class="card stat"><span>Running</span><strong data-count="running">{{ model.counts.running }}</strong></div>
+    <div class="card stat"><span>Queued</span><strong data-count="queued">{{ model.counts.queued }}</strong></div>
+    <div class="card stat danger"><span>Stalled</span><strong data-count="stalled">{{ model.counts.stalled }}</strong></div>
+    <div class="card stat danger"><span>Needs GPT</span><strong data-count="needs_gpt">{{ model.counts.needs_gpt }}</strong></div>
+    <div class="card stat"><span>Publish pending</span><strong data-count="publish_pending">{{ model.counts.publish_pending }}</strong></div>
+    <div class="card stat"><span>Completed</span><strong data-count="completed">{{ model.counts.completed }}</strong></div>
+  </section>
+
+  <section class="grid two">
+    <div class="card">
+      <div class="section-title"><h2>Server</h2><span class="badge {{ 'ok' if model.server.controller_service == 'active' else 'bad' }}">controller {{ model.server.controller_service }}</span></div>
+      <div class="metrics">
+        <div><span>CPU</span><strong id="metric-cpu">{{ '%.1f%%'|format(model.server.cpu_percent) if model.server.cpu_percent is not none else 'warming…' }}</strong></div>
+        <div><span>RAM</span><strong id="metric-ram">{{ '%.1f%%'|format(model.server.memory_percent) if model.server.memory_percent is not none else '—' }}</strong></div>
+        <div><span>Disk</span><strong id="metric-disk">{{ '%.1f%%'|format(model.server.disk_percent) }}</strong></div>
+        <div><span>Load 1m</span><strong id="metric-load">{{ '%.2f'|format(model.server.load_1) if model.server.load_1 is not none else '—' }}</strong></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="section-title"><h2>Resource groups</h2></div>
+      {% for group in model.resources %}
+      <div class="resource-row"><div><strong>{{ group.name }}</strong><small>{{ group.used }} / {{ group.limit }} slots</small></div><div class="bar"><i style="width: {{ [100, (group.used / group.limit * 100)]|min }}%"></i></div></div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-title"><h2>Running jobs</h2><a href="/tasks?status=running">View all</a></div>
+    {% if model.running %}
+    <div class="table-wrap"><table><thead><tr><th>Task</th><th>Status</th><th>Health</th><th>Progress</th><th>Phase</th><th>Updated</th></tr></thead><tbody>
+    {% for task in model.running %}<tr><td><a href="/tasks/{{ task.repo_id }}/{{ task.task_id }}"><strong>{{ task.task_id }}</strong><small>{{ task.repo_id }}</small></a></td><td><span class="badge running">{{ task.status }}</span></td><td><span class="badge {{ (task.health_status or 'none')|lower }}">{{ task.health_status or '—' }}</span></td><td>{% if task.percent is not none %}<div class="progress"><i style="width: {{ task.percent }}%"></i></div><small>{{ '%.1f%%'|format(task.percent) }} · {{ task.progress }} / {{ task.total }}</small>{% else %}—{% endif %}</td><td>{{ task.phase or '—' }}</td><td>{{ task.updated_human }}</td></tr>{% endfor %}
+    </tbody></table></div>
+    {% else %}<p class="empty">No running jobs.</p>{% endif %}
+  </section>
+
+  <section class="card">
+    <div class="section-title"><h2>Repositories</h2></div>
+    <div class="repo-grid">{% for repo in model.repos %}<a class="repo-card" href="/tasks?repo={{ repo.id }}"><strong>{{ repo.id }}</strong><span>{{ repo.running }} running · {{ repo.queued }} queued</span><span class="{{ 'text-danger' if repo.attention else '' }}">{{ repo.attention }} attention</span><small>scan {{ repo.last_scan_human }}</small></a>{% endfor %}</div>
+  </section>
+{% endblock %}

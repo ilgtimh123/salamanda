@@ -258,11 +258,12 @@ class Controller:
             running_rows = self.state.list_recoverable_plans()
             rows = list(running_rows)
             seen = {(row.repo_id, row.task_id) for row in rows}
-            for ready in self.state.list_ready(self.cfg.controller.max_attempts):
-                key = (ready.repo_id, ready.task_id)
-                if key not in seen:
-                    rows.append(ready)
-                    seen.add(key)
+            if not self.state.is_scheduler_paused():
+                for ready in self.state.list_ready(self.cfg.controller.max_attempts):
+                    key = (ready.repo_id, ready.task_id)
+                    if key not in seen:
+                        rows.append(ready)
+                        seen.add(key)
 
             for row in rows:
                 if capacity <= 0:

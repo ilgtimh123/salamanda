@@ -308,3 +308,15 @@ Salamanda treats heartbeat freshness and progress movement as separate signals:
 `STALLED` is observational by default. Salamanda does **not** kill or restart the process merely because health is stale. GPT remains responsible for deciding recovery policy.
 
 Health state is persisted in SQLite and in the local attempt `health.json`. When configured, live snapshots are also published to a dedicated `status/<TASK-ID>` Git branch, so GPT can inspect progress while the result branch is still running.
+
+
+## Web dashboard
+
+Salamanda v0.5 includes a separate single-user control dashboard:
+
+```bash
+pip install -e '.[dashboard]'
+salamanda --config config.toml web
+```
+
+It defaults to `http://127.0.0.1:8765` and provides overview, queue/task inspection, health/progress, logs/artifacts, Attention, server/resource metrics, SSE live updates, `/api/gpt/summary`, and narrow safe controls. See [`docs/DASHBOARD.md`](docs/DASHBOARD.md).
