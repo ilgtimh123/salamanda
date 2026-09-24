@@ -26,8 +26,8 @@ class WebAppV06RouteTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             app = create_app(self._config(Path(tmp)))
-            client = TestClient(app)
-            response = client.get("/repositories", headers={"host": "127.0.0.1"})
+            with TestClient(app) as client:
+                response = client.get("/repositories", headers={"host": "127.0.0.1"})
             self.assertEqual(response.status_code, 200)
             self.assertIn("Repository", response.text)
 
@@ -36,12 +36,12 @@ class WebAppV06RouteTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             app = create_app(self._config(Path(tmp)))
-            client = TestClient(app)
-            response = client.post(
-                "/api/repositories/validate",
-                headers={"host": "127.0.0.1"},
-                json={"url": "owner/project"},
-            )
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/repositories/validate",
+                    headers={"host": "127.0.0.1"},
+                    json={"url": "owner/project"},
+                )
             self.assertEqual(response.status_code, 403)
             self.assertNotIn('"loc":["query","request"]', response.text)
 

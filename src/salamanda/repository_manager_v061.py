@@ -1,0 +1,506 @@
+from __future__ import annotations
+
+from dataclasses import asdict
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+
+from .gitops import GitError, GitRepo, run as git_run
+from .repository_manager import (
+    GPT_POLICY_TEXT,
+    MANAGED_MARKER,
+    POLICY_META_PATH,
+    POLICY_NAME,
+    POLICY_RELATIVE_PATH,
+    POLICY_VERSION,
+    PROJECT_CONTEXT_PATH,
+    PROJECT_CONTEXT_TEMPLATE,
+    REPO_ID_RE,
+    ROOT_POLICY_PATH,
+    ManagedRepo,
+    RepositoryRegistry as _BaseRepositoryRegistry,
+)
+
+
+ROOT_MANAGED_START = "<!-- SALAMANDA-MANAGED-GPT-POLICY:START -->"
+ROOT_MANAGED_END = "<!-- SALAMANDA-MANAGED-GPT-POLICY:END -->"
+MIN_POLL_SECONDS = 5
+MAX_POLL_SECONDS = 86400
+
+
+def _canonical_git_url(value: str) -> str:
+    value = value.strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    parsed = urlparse(value)
+    if parsed.scheme == "https" and parsed.netloc.lower() == "github.com":
+        return f"https://github.com{parsed.path}".rstrip("/")
+    return value
+
+
+class SafeGitRepo(GitRepo):
+    """GitRepo that refuses to operate on a clone belonging to another remote."""
+
+    def ensure_clone(self) -> None:
+        if (self.root / ".git").exists():
+            current = git_run(["git", "remote", "get-url", "origin"], cwd=self.root).strip()
+            if _canonical_git_url(current) != _canonical_git_url(self.url):
+                raise GitError(
+                    "existing Salamanda clone origin does not match configured repository: "
+                    f"root={self.root} origin={current!r} configured={self.url!r}. "
+                    "Use a different repository ID or archive/remove the retained clone explicitly."
+                )
+            return
+        super().ensure_clone()
+
+
+class RepositoryRegistry(_BaseRepositoryRegistry):
+    """v0.6.1 hardened registry.
+
+    Registry writes are atomic, mutations are serialized within the dashboard
+    process, effective state is decoded from one file snapshot, and repository
+    settings are validated before any policy commit/push happens.
+    """
+
+    def __init__(self, workspace: Path, bootstrap=()) -> None:
+        super().__init__(workspace, bootstrap)
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _decode_payload(raw: dict[str, Any]) -> tuple[dict[str, ManagedRepo], set[str]]:
+        repos: dict[str, ManagedRepo] = {}
+        items = raw.get("repositories", []) if isinstance(raw, dict) else []
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    repo = ManagedRepo(
+                        id=str(item["id"]),
+                        url=str(item["url"]),
+                        branch=str(item.get("branch", "main")),
+                        enabled=bool(item.get("enabled", True)),
+                        poll_seconds=(int(item["poll_seconds"]) if item.get("poll_seconds") is not None else None),
+                        task_glob=str(item.get("task_glob", ".agent/tasks/*.md")),
+                        enforce_policy=bool(item.get("enforce_policy", True)),
+                        install_policy=bool(item.get("install_policy", True)),
+                        scan_requested_at=float(item.get("scan_requested_at", 0.0)),
+                        updated_at=float(item.get("updated_at", 0.0)),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if REPO_ID_RE.fullmatch(repo.id):
+                    repos[repo.id] = repo
+
+        removed_raw = raw.get("removed", []) if isinstance(raw, dict) else []
+        removed = {
+            str(item)
+            for item in removed_raw
+            if isinstance(removed_raw, list)
+            and isinstance(item, str)
+            and REPO_ID_RE.fullmatch(item)
+        }
+        return repos, removed
+
+    def _load_snapshot(self) -> tuple[dict[str, ManagedRepo], set[str]]:
+        with self._lock:
+            if not self.path.exists():
+                return {}, set()
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"repository registry is corrupt: {self.path}: {exc}") from exc
+            if not isinstance(raw, dict):
+                raise RuntimeError(f"repository registry root must be an object: {self.path}")
+            return self._decode_payload(raw)
+
+    def _load_managed(self) -> dict[str, ManagedRepo]:
+        return self._load_snapshot()[0]
+
+    def _load_removed(self) -> set[str]:
+        return self._load_snapshot()[1]
+
+    def _save_snapshot(self, repos: dict[str, ManagedRepo], removed: set[str]) -> None:
+        with self._lock:
+            payload = {
+                "schema": 3,
+                "updated_at": time.time(),
+                "repositories": [asdict(repos[key]) for key in sorted(repos)],
+                "removed": sorted(removed),
+            }
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.path)
+
+    def _save_managed(self, repos: dict[str, ManagedRepo], removed: set[str] | None = None) -> None:
+        with self._lock:
+            if removed is None:
+                _, removed = self._load_snapshot()
+            self._save_snapshot(repos, removed)
+
+    def revision(self) -> tuple[int, int, int]:
+        try:
+            stat = self.path.stat()
+            # os.replace() gives each registry generation a new inode. Including
+            # it prevents same-size/same-timestamp replacements being missed.
+            return stat.st_ino, stat.st_mtime_ns, stat.st_size
+        except FileNotFoundError:
+            return 0, 0, 0
+
+    def effective(self) -> dict[str, ManagedRepo]:
+        managed, removed = self._load_snapshot()
+        result: dict[str, ManagedRepo] = {
+            repo.id: ManagedRepo(
+                id=repo.id,
+                url=repo.url,
+                branch=repo.branch,
+                enabled=repo.enabled,
+                poll_seconds=repo.poll_seconds,
+                task_glob=repo.task_glob,
+                enforce_policy=False,
+                install_policy=False,
+                updated_at=0.0,
+            )
+            for repo in self.bootstrap
+            if repo.id not in removed
+        }
+        for repo_id, repo in managed.items():
+            if repo_id not in removed:
+                result[repo_id] = repo
+        return result
+
+    @staticmethod
+    def _validate_branch_name(branch: str) -> str:
+        branch = branch.strip()
+        if not branch:
+            raise ValueError("branch is required")
+        proc = subprocess.run(
+            ["git", "check-ref-format", "--branch", branch],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"invalid Git branch name: {branch!r}")
+        return branch
+
+    @staticmethod
+    def _validate_poll_seconds(value: int | None) -> int | None:
+        if value is None:
+            return None
+        value = int(value)
+        if value < MIN_POLL_SECONDS or value > MAX_POLL_SECONDS:
+            raise ValueError(
+                f"poll_seconds must be between {MIN_POLL_SECONDS} and {MAX_POLL_SECONDS}"
+            )
+        return value
+
+    @staticmethod
+    def _validate_task_glob(value: str) -> str:
+        value = (value or ".agent/tasks/*.md").strip()
+        if not value or value.startswith("/") or "\x00" in value:
+            raise ValueError("task_glob must be a non-empty relative path pattern")
+        parts = value.replace("\\", "/").split("/")
+        if ".." in parts:
+            raise ValueError("task_glob may not escape the repository with '..'")
+        return value
+
+    def validate_remote(self, value: str, branch: str | None = None) -> dict[str, str]:
+        url = self.normalize_url(value)
+        output = self._run(["git", "ls-remote", "--symref", url, "HEAD"], timeout=60)
+        default_branch = ""
+        head_sha = ""
+        for line in output.splitlines():
+            if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+                default_branch = line.split("ref: refs/heads/", 1)[1].split("\t", 1)[0]
+            elif line.endswith("\tHEAD") and not line.startswith("ref:"):
+                head_sha = line.split("\t", 1)[0]
+        chosen = self._validate_branch_name(branch or default_branch or "main")
+        branch_output = self._run(
+            ["git", "ls-remote", "--heads", url, f"refs/heads/{chosen}"], timeout=60
+        )
+        if not branch_output.strip():
+            raise ValueError(f"branch {chosen!r} does not exist or is inaccessible")
+        return {
+            "url": url,
+            "id": self.derive_id(url),
+            "branch": chosen,
+            "head_sha": head_sha,
+        }
+
+    def assert_local_clone_compatible(self, repo_id: str, url: str) -> None:
+        if not REPO_ID_RE.fullmatch(repo_id):
+            raise ValueError(f"unsafe repository id: {repo_id!r}")
+        root = self.workspace / "repos" / repo_id
+        if not root.exists():
+            return
+        if not (root / ".git").exists():
+            if any(root.iterdir()):
+                raise ValueError(
+                    f"local workspace collision: {root} exists and is not a Git clone; use another repository ID"
+                )
+            return
+        proc = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=root,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"cannot read origin URL from retained clone {root}: {proc.stdout.strip()}")
+        current = proc.stdout.strip()
+        if _canonical_git_url(current) != _canonical_git_url(url):
+            raise ValueError(
+                f"repository ID {repo_id!r} already has a retained clone for {current!r}; "
+                "use a different Repository ID or explicitly archive/delete that clone first"
+            )
+
+    def validate_candidate(self, repo: ManagedRepo) -> ManagedRepo:
+        if not REPO_ID_RE.fullmatch(repo.id):
+            raise ValueError(f"unsafe repository id: {repo.id!r}")
+        normalized = self.normalize_url(repo.url)
+        branch = self._validate_branch_name(repo.branch)
+        poll_seconds = self._validate_poll_seconds(repo.poll_seconds)
+        task_glob = self._validate_task_glob(repo.task_glob)
+        self.assert_local_clone_compatible(repo.id, normalized)
+        return ManagedRepo(
+            id=repo.id,
+            url=normalized,
+            branch=branch,
+            enabled=repo.enabled,
+            poll_seconds=poll_seconds,
+            task_glob=task_glob,
+            enforce_policy=repo.enforce_policy,
+            install_policy=repo.install_policy,
+            scan_requested_at=repo.scan_requested_at,
+            updated_at=repo.updated_at,
+        )
+
+    def upsert(
+        self,
+        *,
+        repo_id: str,
+        url: str,
+        branch: str,
+        enabled: bool = True,
+        poll_seconds: int | None = None,
+        task_glob: str = ".agent/tasks/*.md",
+        enforce_policy: bool = True,
+        install_policy: bool = True,
+    ) -> ManagedRepo:
+        repo_id = repo_id.strip()
+        normalized = self.normalize_url(url)
+        branch = self._validate_branch_name(branch)
+        poll_seconds = self._validate_poll_seconds(poll_seconds)
+        task_glob = self._validate_task_glob(task_glob)
+        self.assert_local_clone_compatible(repo_id, normalized)
+        with self._lock:
+            repos, removed = self._load_snapshot()
+            previous = repos.get(repo_id)
+            removed.discard(repo_id)
+            repo = ManagedRepo(
+                id=repo_id,
+                url=normalized,
+                branch=branch,
+                enabled=enabled,
+                poll_seconds=poll_seconds,
+                task_glob=task_glob,
+                enforce_policy=enforce_policy,
+                install_policy=install_policy,
+                scan_requested_at=(previous.scan_requested_at if previous else time.time()),
+                updated_at=time.time(),
+            )
+            repos[repo_id] = repo
+            self._save_snapshot(repos, removed)
+            return repo
+
+    def set_enabled(self, repo_id: str, enabled: bool) -> ManagedRepo:
+        with self._lock:
+            effective = self.effective().get(repo_id)
+            if effective is None:
+                raise KeyError(repo_id)
+            return self.upsert(
+                repo_id=effective.id,
+                url=effective.url,
+                branch=effective.branch,
+                enabled=enabled,
+                poll_seconds=effective.poll_seconds,
+                task_glob=effective.task_glob,
+                enforce_policy=effective.enforce_policy,
+                install_policy=effective.install_policy,
+            )
+
+    def request_scan(self, repo_id: str) -> ManagedRepo:
+        with self._lock:
+            effective = self.effective().get(repo_id)
+            if effective is None:
+                raise KeyError(repo_id)
+            if not effective.enabled:
+                raise ValueError("repository is disabled; enable it before requesting a scan")
+            repos, removed = self._load_snapshot()
+            repo = ManagedRepo(
+                id=effective.id,
+                url=effective.url,
+                branch=effective.branch,
+                enabled=True,
+                poll_seconds=effective.poll_seconds,
+                task_glob=effective.task_glob,
+                enforce_policy=effective.enforce_policy,
+                install_policy=effective.install_policy,
+                scan_requested_at=time.time(),
+                updated_at=time.time(),
+            )
+            repos[repo_id] = repo
+            removed.discard(repo_id)
+            self._save_snapshot(repos, removed)
+            return repo
+
+    def remove(self, repo_id: str) -> None:
+        with self._lock:
+            effective = self.effective()
+            repos, removed = self._load_snapshot()
+            if repo_id not in effective and repo_id not in repos:
+                raise KeyError(repo_id)
+            repos.pop(repo_id, None)
+            removed.add(repo_id)
+            self._save_snapshot(repos, removed)
+
+    def policy_status(self, repo_root: Path) -> dict[str, Any]:
+        policy = repo_root / POLICY_RELATIVE_PATH
+        if not policy.is_file():
+            return {"status": "missing", "version": POLICY_VERSION, "sha256": self.policy_hash}
+        actual = sha256(policy.read_bytes()).hexdigest()
+        if actual != self.policy_hash:
+            return {
+                "status": "outdated",
+                "version": POLICY_VERSION,
+                "sha256": self.policy_hash,
+                "actual_sha256": actual,
+            }
+        meta_path = repo_root / POLICY_META_PATH
+        if not meta_path.is_file():
+            return {
+                "status": "metadata-missing",
+                "version": POLICY_VERSION,
+                "sha256": self.policy_hash,
+                "actual_sha256": actual,
+            }
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+        if (
+            not isinstance(meta, dict)
+            or meta.get("rule") != POLICY_NAME
+            or int(meta.get("version", 0) or 0) != POLICY_VERSION
+            or meta.get("sha256") != self.policy_hash
+        ):
+            return {
+                "status": "metadata-outdated",
+                "version": POLICY_VERSION,
+                "sha256": self.policy_hash,
+                "actual_sha256": actual,
+            }
+        return {
+            "status": "current",
+            "version": POLICY_VERSION,
+            "sha256": self.policy_hash,
+            "actual_sha256": actual,
+        }
+
+    @staticmethod
+    def _merge_root_policy(existing: str) -> str:
+        block = f"{ROOT_MANAGED_START}\n{GPT_POLICY_TEXT.rstrip()}\n{ROOT_MANAGED_END}"
+        if ROOT_MANAGED_START in existing and ROOT_MANAGED_END in existing:
+            start = existing.index(ROOT_MANAGED_START)
+            end = existing.index(ROOT_MANAGED_END, start) + len(ROOT_MANAGED_END)
+            return existing[:start].rstrip() + ("\n\n" if existing[:start].strip() else "") + block + existing[end:]
+        if existing.strip() == GPT_POLICY_TEXT.strip():
+            return block + "\n"
+        policy_body = GPT_POLICY_TEXT.rstrip()
+        if MANAGED_MARKER in existing and policy_body in existing:
+            return existing.replace(policy_body, block, 1)
+        prefix = existing.rstrip()
+        return (prefix + "\n\n" if prefix else "") + block + "\n"
+
+    def install_policy_to_remote(self, repo: ManagedRepo) -> dict[str, Any]:
+        repo = self.validate_candidate(repo)
+        management_root = self.workspace / "management"
+        management_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f"policy-{repo.id}-", dir=management_root) as tmp_name:
+            root = Path(tmp_name)
+            self._run(
+                ["git", "clone", "--filter=blob:none", "--no-tags", "--branch", repo.branch, repo.url, str(root)],
+                timeout=600,
+            )
+            self._run(["git", "config", "user.name", "Salamanda Manager"], cwd=root)
+            self._run(["git", "config", "user.email", "salamanda-manager@localhost"], cwd=root)
+
+            managed_policy = root / POLICY_RELATIVE_PATH
+            managed_policy.parent.mkdir(parents=True, exist_ok=True)
+            managed_policy.write_text(GPT_POLICY_TEXT, encoding="utf-8")
+
+            meta = root / POLICY_META_PATH
+            meta.write_text(
+                json.dumps(
+                    {
+                        "rule": POLICY_NAME,
+                        "version": POLICY_VERSION,
+                        "sha256": self.policy_hash,
+                        "managed_by": "Salamanda",
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            context = root / PROJECT_CONTEXT_PATH
+            if not context.exists():
+                context.parent.mkdir(parents=True, exist_ok=True)
+                context.write_text(PROJECT_CONTEXT_TEMPLATE, encoding="utf-8")
+
+            root_policy = root / ROOT_POLICY_PATH
+            existing = root_policy.read_text(encoding="utf-8", errors="replace") if root_policy.exists() else ""
+            root_policy.write_text(self._merge_root_policy(existing), encoding="utf-8")
+
+            self._run(
+                [
+                    "git",
+                    "add",
+                    "-f",
+                    "--",
+                    POLICY_RELATIVE_PATH,
+                    POLICY_META_PATH,
+                    PROJECT_CONTEXT_PATH,
+                    ROOT_POLICY_PATH,
+                ],
+                cwd=root,
+            )
+            changed = subprocess.run(
+                ["git", "diff", "--cached", "--quiet"],
+                cwd=root,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode != 0
+            if changed:
+                self._run(
+                    ["git", "commit", "-m", f"chore: install Salamanda GPT policy v{POLICY_VERSION}"],
+                    cwd=root,
+                    timeout=180,
+                )
+                self._run(["git", "push", "origin", f"HEAD:{repo.branch}"], cwd=root, timeout=600)
+            commit = self._run(["git", "rev-parse", "HEAD"], cwd=root).strip()
+            return {"changed": changed, "commit": commit, "sha256": self.policy_hash}

@@ -8,7 +8,7 @@
     <label><strong>GitHub URL</strong><input id="repo-url" type="text" placeholder="https://github.com/owner/project or owner/project" autocomplete="off"></label>
     <label><strong>Repository ID</strong><input id="repo-id" type="text" placeholder="auto from URL"></label>
     <label><strong>Branch</strong><input id="repo-branch" type="text" placeholder="auto detect"></label>
-    <label><strong>Poll seconds</strong><input id="repo-poll" type="number" min="5" placeholder="default"></label>
+    <label><strong>Poll seconds</strong><input id="repo-poll" type="number" min="5" max="86400" placeholder="default"></label>
   </div>
   <p><label><input id="repo-install-policy" type="checkbox" checked> Install/update <code>GPT_MUST_READ_BEFORE_DOING</code> on activation</label></p>
   <p><label><input id="repo-enforce-policy" type="checkbox" checked> Enforce exact policy acknowledgement, explicit steps, allowed paths, and deterministic evaluators</label></p>
@@ -20,13 +20,23 @@
 </section>
 
 <section class="card">
-  <div class="section-title"><h2>Managed repositories</h2><button class="button" type="button" onclick="loadRepos()">Refresh</button></div>
+  <div class="section-title"><h2>Repositories</h2><button class="button" type="button" onclick="loadRepos()">Refresh</button></div>
   <div id="managed-repositories" class="repo-grid"><p class="empty">Loading…</p></div>
 </section>
 {% endblock %}
 {% block scripts %}
 <script>
 const result = document.getElementById('repo-result');
+let currentRepos = new Map();
+
+function esc(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
 
 function showResult(value, bad=false) {
   result.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -37,7 +47,10 @@ async function api(path, options={}) {
   const response = await fetch(path, {headers: {'Content-Type':'application/json'}, ...options});
   let data;
   try { data = await response.json(); } catch { data = {detail: await response.text()}; }
-  if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || data);
+    throw new Error(detail || `HTTP ${response.status}`);
+  }
   return data;
 }
 
@@ -52,13 +65,26 @@ function payload() {
   };
 }
 
+function prefillRepo(id) {
+  const r = currentRepos.get(id);
+  if (!r) return;
+  document.getElementById('repo-url').value = r.url;
+  document.getElementById('repo-id').value = r.id;
+  document.getElementById('repo-branch').value = r.branch;
+  document.getElementById('repo-poll').value = r.poll_seconds ?? '';
+  document.getElementById('repo-install-policy').checked = true;
+  document.getElementById('repo-enforce-policy').checked = true;
+  window.scrollTo({top: 0, behavior: 'smooth'});
+  showResult(`Loaded ${r.id}. Review settings, then click Validate & Activate to adopt/manage it.`);
+}
+
 async function validateRepo() {
   showResult('Validating repository and current server Git auth…');
   try {
     const p = payload();
     const data = await api('/api/repositories/validate', {method:'POST', body:JSON.stringify({url:p.url, branch:p.branch})});
-    document.getElementById('repo-id').value ||= data.id;
-    document.getElementById('repo-branch').value ||= data.branch;
+    if (!document.getElementById('repo-id').value.trim()) document.getElementById('repo-id').value = data.id;
+    if (!document.getElementById('repo-branch').value.trim()) document.getElementById('repo-branch').value = data.branch;
     showResult(data);
   } catch (e) { showResult(e.message, true); }
 }
@@ -86,25 +112,36 @@ async function loadRepos() {
   try {
     const data = await api('/api/repositories');
     document.getElementById('repo-policy-summary').textContent = `policy v${data.policy.version} · ${data.policy.sha256.slice(0,12)}`;
+    currentRepos = new Map(data.repositories.map(r => [r.id, r]));
     const root = document.getElementById('managed-repositories');
-    if (!data.repositories.length) { root.innerHTML = '<p class="empty">No repositories.</p>'; return; }
-    root.innerHTML = data.repositories.map(r => `
+    if (!data.repositories.length) { root.innerHTML = '<p class="empty">No repositories. Paste a GitHub repository above to activate one.</p>'; return; }
+    root.innerHTML = data.repositories.map(r => {
+      const busy = r.running > 0;
+      const scanDisabled = !r.enabled ? ' disabled title="Enable the repository before scanning"' : '';
+      const mutateDisabled = busy ? ' disabled title="Wait for running/publish_pending work to finish"' : '';
+      const policyButton = r.install_policy
+        ? `<button class="button" onclick="repoAction('${r.id}','policy/update')">Update policy</button>`
+        : `<button class="button good" onclick="prefillRepo('${r.id}')">Adopt policy</button>`;
+      const toggleButton = r.enabled
+        ? `<button class="button warn"${mutateDisabled} onclick="repoAction('${r.id}','disable')">Disable</button>`
+        : `<button class="button good" onclick="repoAction('${r.id}','enable')">Enable</button>`;
+      const error = r.last_error ? ` · ERROR: ${esc(r.last_error)}` : '';
+      return `
       <div class="repo-card" style="display:block">
-        <strong>${r.id}</strong>
-        <span>${r.branch} · ${r.enabled ? 'Active' : 'Disabled'} · ${r.source}</span>
+        <strong>${esc(r.id)}</strong>
+        <span>${esc(r.branch)} · ${r.enabled ? 'Active' : 'Disabled'} · ${esc(r.source)}</span>
         <span>${r.running} running · ${r.queued} queued · ${r.attention} attention</span>
-        <span>Policy: ${r.policy.status}${r.enforce_policy ? ' (enforced)' : ''}</span>
-        <small>${r.url}</small>
-        <small>scan ${r.last_scan_human}${r.last_error ? ' · ERROR: ' + r.last_error : ''}</small>
+        <span>Policy: ${esc(r.policy.status)}${r.enforce_policy ? ' (enforced)' : ''}</span>
+        <small>${esc(r.url)}</small>
+        <small>scan ${esc(r.last_scan_human)}${error}</small>
         <div class="top-actions" style="margin-top:.75rem">
-          <button class="button" onclick="repoAction('${r.id}','scan')">Scan now</button>
-          <button class="button" onclick="repoAction('${r.id}','policy/update')">Update policy</button>
-          ${r.enabled
-            ? `<button class="button warn" onclick="repoAction('${r.id}','disable')">Disable</button>`
-            : `<button class="button good" onclick="repoAction('${r.id}','enable')">Enable</button>`}
-          <button class="button danger" onclick="repoAction('${r.id}','remove','Remove ${r.id} from Salamanda? It will disappear from this list and stop being scanned. The local clone will be retained.')">Remove</button>
+          <button class="button"${scanDisabled} onclick="repoAction('${r.id}','scan')">Scan now</button>
+          ${policyButton}
+          ${toggleButton}
+          <button class="button danger"${mutateDisabled} onclick="repoAction('${r.id}','remove','Remove ${r.id} from Salamanda management? It will disappear from active dashboards and queued work will be cancelled. The local clone and history will be retained.')">Remove</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   } catch (e) { showResult(e.message, true); }
 }
 

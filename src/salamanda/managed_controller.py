@@ -5,8 +5,9 @@ import logging
 import time
 
 from .controller import Controller, RepoRuntime
-from .gitops import GitRepo
-from .repository_manager import RepositoryRegistry
+from .managed_state import ManagedStateDB
+from .policy_guard import validate_managed_task_safety
+from .repository_manager_v061 import RepositoryRegistry, SafeGitRepo
 from .task import parse_task
 
 
@@ -21,6 +22,21 @@ class ManagedController(Controller):
         self.registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
         merged = replace(cfg, repos=self.registry.effective_configs())
         super().__init__(merged)
+
+        # Use managed-state claims after base recovery has loaded immutable task
+        # snapshots and reserved any persisted running-step resources.
+        self.state.close()
+        self.state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+
+        # Base Controller deliberately knows nothing about registry identity
+        # checks. Replace its lazy Git handles before the first scan.
+        for repo_id, rr in list(self.repos.items()):
+            rr.git = SafeGitRepo(
+                self.cfg.controller.workspace_root / "repos" / rr.cfg.id,
+                rr.cfg.url,
+                rr.cfg.branch,
+                self.cfg.controller.git_fetch_timeout_seconds,
+            )
         self._registry_revision = self.registry.revision()
         self._scan_requests: dict[str, float] = {
             repo_id: repo.scan_requested_at
@@ -42,7 +58,7 @@ class ManagedController(Controller):
         revision = self.registry.revision()
         if revision == self._registry_revision:
             return
-        self._registry_revision = revision
+
         effective = self.registry.effective()
         desired = {
             repo_id: repo.to_repo_config()
@@ -50,20 +66,25 @@ class ManagedController(Controller):
             if repo.enabled
         }
         now = time.monotonic()
+        deferred = False
 
         for repo_id in list(self.repos):
             if repo_id in desired:
                 continue
             if repo_id in self.active_repos:
+                deferred = True
                 log.info("deferring repository removal while task is active repo=%s", repo_id)
                 continue
             self.repos.pop(repo_id, None)
+            self._scan_requests.pop(repo_id, None)
+            for key in [key for key in self._task_specs if key[0] == repo_id]:
+                self._task_specs.pop(key, None)
             log.info("repository disabled/removed repo=%s", repo_id)
 
         for repo_id, rc in desired.items():
             current = self.repos.get(repo_id)
             if current is None:
-                git = GitRepo(
+                git = SafeGitRepo(
                     self.cfg.controller.workspace_root / "repos" / rc.id,
                     rc.url,
                     rc.branch,
@@ -73,9 +94,10 @@ class ManagedController(Controller):
                 log.info("repository hot-added repo=%s branch=%s", repo_id, rc.branch)
             elif not self._same_repo_config(current.cfg, rc):
                 if repo_id in self.active_repos:
+                    deferred = True
                     log.info("deferring repository update while task is active repo=%s", repo_id)
                 else:
-                    git = GitRepo(
+                    git = SafeGitRepo(
                         self.cfg.controller.workspace_root / "repos" / rc.id,
                         rc.url,
                         rc.branch,
@@ -90,19 +112,27 @@ class ManagedController(Controller):
                 self.repos[repo_id].next_poll = now
             self._scan_requests[repo_id] = requested
 
+        # Do not acknowledge the registry generation while a change is deferred.
+        # Otherwise the controller never retries it after the active task exits.
+        if not deferred:
+            self._registry_revision = revision
+
     def scan_repo(self, rr: RepoRuntime) -> None:
         try:
             sha = rr.git.fetch_and_ff()
-            self.state.update_repo(rr.cfg.id, sha)
             files = sorted(rr.git.root.glob(rr.cfg.task_glob))
             accepted = 0
             rejected = 0
+            rejected_messages: list[str] = []
             for path in files:
+                task = None
                 try:
                     task = parse_task(path)
                     if not task.is_pending:
                         continue
                     self.registry.validate_task_policy(rr.cfg.id, rr.git.root, path, task)
+                    if self.registry.policy_required(rr.cfg.id):
+                        validate_managed_task_safety(path, task)
                     row = self.state.upsert_discovered(
                         rr.cfg.id,
                         task.id,
@@ -112,13 +142,13 @@ class ManagedController(Controller):
                         sha,
                     )
                     if row.spec_hash != task.spec_hash:
-                        log.error(
-                            "%s: task id conflict task=%s original_hash=%s new_hash=%s",
-                            rr.cfg.id,
-                            task.id,
-                            row.spec_hash,
-                            task.spec_hash,
+                        message = (
+                            f"task id conflict task={task.id} original_hash={row.spec_hash} "
+                            f"new_hash={task.spec_hash}"
                         )
+                        rejected_messages.append(message)
+                        log.error("%s: %s", rr.cfg.id, message)
+                        rejected += 1
                         continue
                     self.task_store.persist(rr.cfg.id, task)
                     if task.steps:
@@ -131,7 +161,32 @@ class ManagedController(Controller):
                     accepted += 1
                 except Exception as exc:
                     rejected += 1
-                    log.error("%s: rejected task %s: %s", rr.cfg.id, path, exc)
+                    message = f"rejected task {path.name}: {type(exc).__name__}: {exc}"
+                    rejected_messages.append(message)
+                    log.error("%s: %s", rr.cfg.id, message)
+
+                    # A repo can be adopted into policy enforcement while an
+                    # older unmanaged task is already queued in memory. Never
+                    # let that stale snapshot bypass the newly-active policy.
+                    if task is not None and self.registry.policy_required(rr.cfg.id):
+                        key = (rr.cfg.id, task.id)
+                        self._task_specs.pop(key, None)
+                        try:
+                            current = self.state.get_task(*key)
+                        except KeyError:
+                            current = None
+                        if current is not None and current.status in {"pending", "retry"}:
+                            self.state.mark_needs_gpt(
+                                rr.cfg.id,
+                                task.id,
+                                "task rejected by active managed policy; create a new task ID after fixing the policy acknowledgement: "
+                                + str(exc),
+                            )
+
+            repo_error = None
+            if rejected_messages:
+                repo_error = "\n".join(rejected_messages[-10:])[-20000:]
+            self.state.update_repo(rr.cfg.id, sha, repo_error)
             log.info(
                 "scan repo=%s sha=%s tasks=%d accepted=%d rejected=%d",
                 rr.cfg.id,
@@ -162,6 +217,10 @@ class ManagedController(Controller):
                             rr.cfg.poll_seconds or self.cfg.controller.poll_seconds
                         )
                 self._reap()
+                # A dashboard mutation can arrive during a slow network scan.
+                # Re-sync immediately before dispatch so removed/disabled repos
+                # are not given fresh work from stale runtime state.
+                self._sync_managed_repositories()
                 self._dispatch()
                 time.sleep(self.cfg.controller.scan_tick_seconds)
         finally:
