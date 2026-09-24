@@ -50,6 +50,11 @@ class SafeGitRepo(GitRepo):
     """GitRepo that refuses to operate on a clone belonging to another remote."""
 
     def ensure_clone(self) -> None:
+        if self.root.is_symlink():
+            raise GitError(
+                f"refusing Salamanda clone path symlink: {self.root}; "
+                "managed clone roots must be real directories inside the workspace"
+            )
         if (self.root / ".git").exists():
             current = git_run(["git", "remote", "get-url", "origin"], cwd=self.root).strip()
             if _canonical_git_url(current) != _canonical_git_url(self.url):
@@ -242,6 +247,10 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
         if not REPO_ID_RE.fullmatch(repo_id):
             raise ValueError(f"unsafe repository id: {repo_id!r}")
         root = self.workspace / "repos" / repo_id
+        if root.is_symlink():
+            raise ValueError(
+                f"local workspace collision: {root} is a symlink; managed clone roots must be real directories"
+            )
         if not root.exists():
             return
         if not (root / ".git").exists():
@@ -268,7 +277,10 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             )
 
     def assert_registered_identity_compatible(self, repo_id: str, url: str) -> None:
-        existing = self.effective().get(repo_id)
+        managed, _ = self._load_snapshot()
+        existing = managed.get(repo_id)
+        if existing is None:
+            existing = next((repo for repo in self.bootstrap if repo.id == repo_id), None)
         if existing is None:
             return
         if _canonical_git_url(existing.url) != _canonical_git_url(url):
@@ -385,7 +397,24 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             repos, removed = self._load_snapshot()
             if repo_id not in effective and repo_id not in repos:
                 raise KeyError(repo_id)
-            repos.pop(repo_id, None)
+            # Keep the managed record as an identity tombstone. `removed`
+            # excludes it from effective runtime state, while retaining URL and
+            # task/history ownership so the same logical ID cannot later be
+            # rebound to a different repository merely because no clone exists.
+            if repo_id not in repos:
+                bootstrap = next((repo for repo in self.bootstrap if repo.id == repo_id), None)
+                if bootstrap is not None:
+                    repos[repo_id] = ManagedRepo(
+                        id=bootstrap.id,
+                        url=bootstrap.url,
+                        branch=bootstrap.branch,
+                        enabled=False,
+                        poll_seconds=bootstrap.poll_seconds,
+                        task_glob=bootstrap.task_glob,
+                        enforce_policy=False,
+                        install_policy=False,
+                        updated_at=time.time(),
+                    )
             removed.add(repo_id)
             self._save_snapshot(repos, removed)
 
