@@ -54,6 +54,48 @@ class ManagedController(Controller):
             and a.agent_command == b.agent_command
         )
 
+    @staticmethod
+    def _execution_context_changes(a, b) -> tuple[str, ...]:
+        """Return fields whose change can make an already-queued task stale."""
+        fields = ("url", "branch", "task_glob", "agent_command")
+        return tuple(field for field in fields if getattr(a, field) != getattr(b, field))
+
+    def _invalidate_stale_queued_tasks(self, repo_id: str, previous, current) -> int:
+        """Fail closed when queued work was discovered under another repo context.
+
+        A pending/retry row is tied to the immutable TaskSpec snapshot that was
+        discovered under the old URL/branch/task glob.  Reusing that snapshot
+        after one of those fields changes can execute work that is no longer
+        present on the configured branch.  Move such rows to ``needs_gpt`` and
+        discard the in-memory snapshot before the new runtime can dispatch.
+        """
+        changes = self._execution_context_changes(previous, current)
+        if not changes:
+            return 0
+
+        reason = (
+            "repository execution context changed while task was queued "
+            f"({', '.join(changes)}); stale task snapshot invalidated. "
+            "Re-scan the configured branch and create a new task ID if the work is still required."
+        )
+        invalidated = 0
+        for row in self.state.snapshot().get("tasks", []):
+            if row.get("repo_id") != repo_id or row.get("status") not in {"pending", "retry"}:
+                continue
+            task_id = str(row["task_id"])
+            self._task_specs.pop((repo_id, task_id), None)
+            self.state.mark_needs_gpt(repo_id, task_id, reason)
+            invalidated += 1
+
+        if invalidated:
+            log.warning(
+                "invalidated %d stale queued task(s) after repository context change repo=%s fields=%s",
+                invalidated,
+                repo_id,
+                ",".join(changes),
+            )
+        return invalidated
+
     def _sync_managed_repositories(self) -> None:
         revision = self.registry.revision()
         if revision == self._registry_revision:
@@ -97,6 +139,7 @@ class ManagedController(Controller):
                     deferred = True
                     log.info("deferring repository update while task is active repo=%s", repo_id)
                 else:
+                    self._invalidate_stale_queued_tasks(repo_id, current.cfg, rc)
                     git = SafeGitRepo(
                         self.cfg.controller.workspace_root / "repos" / rc.id,
                         rc.url,
