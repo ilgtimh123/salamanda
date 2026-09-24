@@ -138,6 +138,25 @@ async function repoAction(id, action, confirmText=null) {
   } catch (e) { showResult(e.message, true); }
 }
 
+function environmentBlock(r) {
+  const env = r.environment || {status:'pending', warning_count:0, blocking_count:0, warnings:[]};
+  if (env.status === 'pending') {
+    return `<div style="margin-top:.65rem"><span class="badge">Environment audit pending clone</span></div>`;
+  }
+  if (!env.warning_count) {
+    return `<div style="margin-top:.65rem"><span class="badge ok">Environment configured</span></div>`;
+  }
+  const items = (env.warnings || []).slice(0, 12).map(w => {
+    const prefix = w.required ? '✗' : '⚠';
+    return `<small style="display:block">${prefix} ${esc(w.message || w.name)}</small>`;
+  }).join('');
+  const more = env.warning_count > 12 ? `<small>… and ${env.warning_count - 12} more</small>` : '';
+  return `<div class="banner warning" style="margin-top:.65rem;padding:.65rem">
+    <strong>Environment: ${env.warning_count} warning(s)${env.blocking_count ? ` · ${env.blocking_count} blocking` : ''}</strong>
+    ${items}${more}
+  </div>`;
+}
+
 async function loadRepos() {
   try {
     const data = await api('/api/repositories');
@@ -166,8 +185,9 @@ async function loadRepos() {
       <div class="repo-card" style="display:block">
         <strong>${esc(r.id)}</strong>
         <span>${esc(r.branch)} · ${runtimeState} · ${esc(r.source)}</span>
-        <span>${r.running} running · ${r.queued} queued · ${r.attention} attention</span>
+        <span>${r.running} running · ${r.queued} queued · ${r.waiting_input || 0} waiting input · ${r.attention} attention</span>
         <span>Policy: ${esc(r.policy.status)}${r.enforce_policy ? ' (enforced)' : ''}</span>
+        ${environmentBlock(r)}
         <small>${esc(r.url)}</small>
         <small>scan ${esc(r.last_scan_human)}${error}</small>
         <div class="top-actions" style="margin-top:.75rem">
