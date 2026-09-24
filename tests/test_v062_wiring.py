@@ -39,7 +39,11 @@ class V062WiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = self._config(Path(tmp))
             app = create_app(cfg)
-            with TestClient(app) as client:
+            # The production dashboard intentionally rejects untrusted Host
+            # headers. TestClient defaults to "testserver", which is not a
+            # production allow-list entry, so exercise the route using the same
+            # trusted localhost origin that real deployments use.
+            with TestClient(app, base_url="http://localhost") as client:
                 response = client.get("/api/repositories")
             self.assertEqual(response.status_code, 200)
             payload = response.json()
