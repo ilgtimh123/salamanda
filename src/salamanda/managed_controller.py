@@ -5,6 +5,7 @@ import logging
 import time
 
 from .controller import Controller, RepoRuntime
+from .managed_state import ManagedStateDB
 from .repository_manager_v061 import RepositoryRegistry, SafeGitRepo
 from .task import parse_task
 
@@ -20,6 +21,12 @@ class ManagedController(Controller):
         self.registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
         merged = replace(cfg, repos=self.registry.effective_configs())
         super().__init__(merged)
+
+        # Use managed-state claims after base recovery has loaded immutable task
+        # snapshots and reserved any persisted running-step resources.
+        self.state.close()
+        self.state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+
         # Base Controller deliberately knows nothing about registry identity
         # checks. Replace its lazy Git handles before the first scan.
         for repo_id, rr in list(self.repos.items()):
