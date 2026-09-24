@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+import json
 import os
 import tempfile
 import unittest
@@ -11,6 +13,13 @@ from fastapi.testclient import TestClient
 from salamanda.config import AgentConfig, Config, ControllerConfig, ExecutionConfig, RepoConfig
 from salamanda.managed_controller import ManagedController
 from salamanda.managed_state import ManagedStateDB
+from salamanda.repository_manager import (
+    GPT_POLICY_TEXT,
+    POLICY_META_PATH,
+    POLICY_NAME,
+    POLICY_RELATIVE_PATH,
+    POLICY_VERSION,
+)
 from salamanda.repository_manager_v061 import RepositoryRegistry, SafeGitRepo
 from salamanda.task import parse_task
 from salamanda.webapp_v06 import create_app
@@ -132,6 +141,90 @@ class TaskBranchAuditTests(unittest.TestCase):
             path = self._write_task(Path(tmp), 'base_branch = "bad^branch"\n')
             with self.assertRaisesRegex(ValueError, "base_branch"):
                 parse_task(path)
+
+
+class ManagedResultBranchAuditTests(unittest.TestCase):
+    def _policy_fixture(self, root: Path):
+        registry = RepositoryRegistry(root)
+        registry.upsert(
+            repo_id="demo",
+            url="https://github.com/example/demo.git",
+            branch="main",
+            enabled=True,
+            enforce_policy=True,
+            install_policy=True,
+        )
+        repo_root = root / "repo"
+        policy_path = repo_root / POLICY_RELATIVE_PATH
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_path.write_text(GPT_POLICY_TEXT, encoding="utf-8")
+        meta_path = repo_root / POLICY_META_PATH
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "rule": POLICY_NAME,
+                    "version": POLICY_VERSION,
+                    "sha256": registry.policy_hash,
+                }
+            ),
+            encoding="utf-8",
+        )
+        task_path = repo_root / ".agent" / "tasks" / "TASK-001.md"
+        task_path.parent.mkdir(parents=True, exist_ok=True)
+        task_path.write_text(
+            "+++\n"
+            'id = "TASK-001"\n'
+            "[policy]\n"
+            f'rule = "{POLICY_NAME}"\n'
+            f"version = {POLICY_VERSION}\n"
+            f'sha256 = "{registry.policy_hash}"\n'
+            "acknowledged = true\n"
+            "+++\n",
+            encoding="utf-8",
+        )
+        return registry, repo_root, task_path
+
+    @staticmethod
+    def _task(result_branch: str, base_branch: str | None = None):
+        return SimpleNamespace(
+            result_branch=result_branch,
+            base_branch=base_branch,
+            allowed_paths=("src/**",),
+            evaluators=(SimpleNamespace(id="check"),),
+            steps=(SimpleNamespace(argv=("python3", "-c", "print(1)")),),
+        )
+
+    def test_managed_result_branch_cannot_equal_configured_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, repo_root, task_path = self._policy_fixture(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "separate branch"):
+                registry.validate_task_policy(
+                    "demo",
+                    repo_root,
+                    task_path,
+                    self._task("main"),
+                )
+
+    def test_managed_result_branch_cannot_equal_explicit_base_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, repo_root, task_path = self._policy_fixture(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "separate branch"):
+                registry.validate_task_policy(
+                    "demo",
+                    repo_root,
+                    task_path,
+                    self._task("feature/source", "feature/source"),
+                )
+
+    def test_managed_result_branch_allows_separate_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, repo_root, task_path = self._policy_fixture(Path(tmp))
+            registry.validate_task_policy(
+                "demo",
+                repo_root,
+                task_path,
+                self._task("agent/TASK-001"),
+            )
 
 
 class MountGuardAuditTests(unittest.TestCase):
