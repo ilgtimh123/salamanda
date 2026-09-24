@@ -14,7 +14,7 @@ salamanda --config config.toml web
 Default bind:
 
 ```text
-http://127.0.0.1:8765
+http://127.0.0.1:8770
 ```
 
 The production installer enables `salamanda-web.service` alongside the controller.
