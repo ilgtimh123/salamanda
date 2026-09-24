@@ -1,11 +1,14 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Mapping
+import asyncio
 import os
+import threading
 import time
 
 from .config import Config
 from .dashboard import _age
+from .managed_state import ManagedStateDB
 from .repository_manager import ManagedRepo
 from .repository_manager_v061 import RepositoryRegistry
 from .state import StateDB
@@ -103,29 +106,29 @@ def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]
     return rows
 
 
+def _repo_busy_in_state(state: StateDB, repo_id: str) -> bool:
+    return any(
+        row.get("repo_id") == repo_id and row.get("status") in {"running", "publish_pending"}
+        for row in state.snapshot().get("tasks", [])
+    )
+
+
 def _repo_busy(cfg: Config, repo_id: str) -> bool:
     state = StateDB(cfg.controller.workspace_root / "state.sqlite3")
     try:
-        return any(
-            row.get("repo_id") == repo_id and row.get("status") in {"running", "publish_pending"}
-            for row in state.snapshot().get("tasks", [])
-        )
+        return _repo_busy_in_state(state, repo_id)
     finally:
         state.close()
 
 
-def _cancel_queued_repo(cfg: Config, repo_id: str) -> int:
-    state = StateDB(cfg.controller.workspace_root / "state.sqlite3")
+def _cancel_queued_repo_in_state(state: StateDB, repo_id: str) -> int:
     cancelled = 0
-    try:
-        for row in state.snapshot().get("tasks", []):
-            if row.get("repo_id") != repo_id or row.get("status") not in {"pending", "retry"}:
-                continue
-            if state.cancel_queued_task(repo_id, str(row["task_id"])):
-                cancelled += 1
-        return cancelled
-    finally:
-        state.close()
+    for row in state.snapshot().get("tasks", []):
+        if row.get("repo_id") != repo_id or row.get("status") not in {"pending", "retry"}:
+            continue
+        if state.cancel_queued_task(repo_id, str(row["task_id"])):
+            cancelled += 1
+    return cancelled
 
 
 def _bool_field(payload: dict[str, Any], name: str, default: bool) -> bool:
@@ -144,6 +147,7 @@ def create_app(cfg: Config):
         raise RuntimeError("Dashboard dependencies are not installed. Run: pip install '.[dashboard]'") from exc
 
     registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
+    mutation_lock = threading.RLock()
     dynamic_cfg = _DynamicConfigProxy(cfg, registry)
     app = create_base_app(dynamic_cfg)
     # Base dashboard keeps a persistent StateDB. Wrap it so its overview/tasks
@@ -158,6 +162,66 @@ def create_app(cfg: Config):
                 status_code=403,
                 detail="repository mutation rejected: use the same dashboard origin or X-Salamanda-Control: 1",
             )
+
+    def activate_blocking(payload: dict[str, Any]) -> dict[str, Any]:
+        with mutation_lock:
+            remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
+            repo_id = str(payload.get("id") or remote["id"]).strip()
+            branch = str(payload.get("branch") or remote["branch"]).strip()
+            enforce_policy = _bool_field(payload, "enforce_policy", True)
+            install_policy = _bool_field(payload, "install_policy", True)
+            poll_raw = payload.get("poll_seconds")
+            poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
+
+            state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+            previous_suspension = state.is_repo_suspended(repo_id)
+            state.set_repo_suspended(repo_id, True)
+            try:
+                if _repo_busy_in_state(state, repo_id):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="repository has running/publish_pending work; wait for it to finish before changing repository settings",
+                    )
+
+                candidate = registry.validate_candidate(
+                    ManagedRepo(
+                        id=repo_id,
+                        url=remote["url"],
+                        branch=branch,
+                        enabled=True,
+                        poll_seconds=poll_seconds,
+                        task_glob=str(payload.get("task_glob") or ".agent/tasks/*.md"),
+                        enforce_policy=enforce_policy,
+                        install_policy=install_policy,
+                        scan_requested_at=time.time(),
+                        updated_at=time.time(),
+                    )
+                )
+                policy_result = None
+                if install_policy:
+                    policy_result = registry.install_policy_to_remote(candidate)
+                repo = registry.upsert(
+                    repo_id=candidate.id,
+                    url=candidate.url,
+                    branch=candidate.branch,
+                    enabled=True,
+                    poll_seconds=candidate.poll_seconds,
+                    task_glob=candidate.task_glob,
+                    enforce_policy=candidate.enforce_policy,
+                    install_policy=candidate.install_policy,
+                )
+                state.set_repo_suspended(repo_id, False)
+                registry.request_scan(repo.id)
+                return {
+                    "ok": True,
+                    "repository": repo.__dict__,
+                    "policy": policy_result,
+                }
+            except Exception:
+                state.set_repo_suspended(repo_id, previous_suspension)
+                raise
+            finally:
+                state.close()
 
     @app.get("/repositories", response_class=HTMLResponse)
     def repositories_page(request: Request):
@@ -186,7 +250,12 @@ def create_app(cfg: Config):
             payload = await request.json()
             if not isinstance(payload, dict):
                 raise ValueError("JSON body must be an object")
-            return {"ok": True, **registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))}
+            remote = await asyncio.to_thread(
+                registry.validate_remote,
+                str(payload.get("url", "")),
+                payload.get("branch"),
+            )
+            return {"ok": True, **remote}
         except HTTPException:
             raise
         except Exception as exc:
@@ -199,53 +268,7 @@ def create_app(cfg: Config):
             payload = await request.json()
             if not isinstance(payload, dict):
                 raise ValueError("JSON body must be an object")
-            remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
-            repo_id = str(payload.get("id") or remote["id"]).strip()
-            branch = str(payload.get("branch") or remote["branch"]).strip()
-            enforce_policy = _bool_field(payload, "enforce_policy", True)
-            install_policy = _bool_field(payload, "install_policy", True)
-            poll_raw = payload.get("poll_seconds")
-            poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
-
-            if _repo_busy(cfg, repo_id):
-                raise HTTPException(
-                    status_code=409,
-                    detail="repository has running/publish_pending work; wait for it to finish before changing repository settings",
-                )
-
-            candidate = registry.validate_candidate(
-                ManagedRepo(
-                    id=repo_id,
-                    url=remote["url"],
-                    branch=branch,
-                    enabled=True,
-                    poll_seconds=poll_seconds,
-                    task_glob=str(payload.get("task_glob") or ".agent/tasks/*.md"),
-                    enforce_policy=enforce_policy,
-                    install_policy=install_policy,
-                    scan_requested_at=time.time(),
-                    updated_at=time.time(),
-                )
-            )
-            policy_result = None
-            if install_policy:
-                policy_result = registry.install_policy_to_remote(candidate)
-            repo = registry.upsert(
-                repo_id=candidate.id,
-                url=candidate.url,
-                branch=candidate.branch,
-                enabled=True,
-                poll_seconds=candidate.poll_seconds,
-                task_glob=candidate.task_glob,
-                enforce_policy=candidate.enforce_policy,
-                install_policy=candidate.install_policy,
-            )
-            registry.request_scan(repo.id)
-            return {
-                "ok": True,
-                "repository": repo.__dict__,
-                "policy": policy_result,
-            }
+            return await asyncio.to_thread(activate_blocking, payload)
         except HTTPException:
             raise
         except Exception as exc:
@@ -254,72 +277,110 @@ def create_app(cfg: Config):
     @app.post("/api/repositories/{repo_id}/enable")
     def enable_repository(repo_id: str, request: Request):
         require_control(request)
-        try:
-            repo = registry.set_enabled(repo_id, True)
-            registry.request_scan(repo_id)
-            return {"ok": True, "repository": repo.__dict__}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="repository not found") from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        with mutation_lock:
+            try:
+                repo = registry.set_enabled(repo_id, True)
+                state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+                try:
+                    state.set_repo_suspended(repo_id, False)
+                finally:
+                    state.close()
+                registry.request_scan(repo_id)
+                return {"ok": True, "repository": repo.__dict__}
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail="repository not found") from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/repositories/{repo_id}/disable")
     def disable_repository(repo_id: str, request: Request):
         require_control(request)
-        if _repo_busy(cfg, repo_id):
-            raise HTTPException(status_code=409, detail="wait for running/publish_pending work to finish before disabling")
-        try:
-            repo = registry.set_enabled(repo_id, False)
-            return {"ok": True, "repository": repo.__dict__}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="repository not found") from exc
+        with mutation_lock:
+            state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+            previous_suspension = state.is_repo_suspended(repo_id)
+            state.set_repo_suspended(repo_id, True)
+            try:
+                if _repo_busy_in_state(state, repo_id):
+                    raise HTTPException(status_code=409, detail="wait for running/publish_pending work to finish before disabling")
+                repo = registry.set_enabled(repo_id, False)
+                return {"ok": True, "repository": repo.__dict__}
+            except KeyError as exc:
+                state.set_repo_suspended(repo_id, previous_suspension)
+                raise HTTPException(status_code=404, detail="repository not found") from exc
+            except HTTPException:
+                state.set_repo_suspended(repo_id, previous_suspension)
+                raise
+            except Exception:
+                state.set_repo_suspended(repo_id, previous_suspension)
+                raise
+            finally:
+                state.close()
 
     @app.post("/api/repositories/{repo_id}/scan")
     def scan_repository(repo_id: str, request: Request):
         require_control(request)
-        try:
-            repo = registry.request_scan(repo_id)
-            return {"ok": True, "scan_requested_at": repo.scan_requested_at}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="repository not found") from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        with mutation_lock:
+            try:
+                repo = registry.request_scan(repo_id)
+                return {"ok": True, "scan_requested_at": repo.scan_requested_at}
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail="repository not found") from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/repositories/{repo_id}/policy/update")
     def update_repository_policy(repo_id: str, request: Request):
         require_control(request)
-        repo = registry.get(repo_id)
-        if repo is None:
-            raise HTTPException(status_code=404, detail="repository not found")
-        if not repo.install_policy:
-            raise HTTPException(
-                status_code=409,
-                detail="this repository is not policy-managed; activate it with Install/Update GPT policy enabled first",
-            )
-        try:
-            result = registry.install_policy_to_remote(repo)
-            if repo.enabled:
-                registry.request_scan(repo_id)
-            return {"ok": True, "policy": result}
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with mutation_lock:
+            repo = registry.get(repo_id)
+            if repo is None:
+                raise HTTPException(status_code=404, detail="repository not found")
+            if not repo.install_policy:
+                raise HTTPException(
+                    status_code=409,
+                    detail="this repository is not policy-managed; activate it with Install/Update GPT policy enabled first",
+                )
+            if _repo_busy(cfg, repo_id):
+                raise HTTPException(status_code=409, detail="wait for running/publish_pending work to finish before updating policy")
+            try:
+                result = registry.install_policy_to_remote(repo)
+                if repo.enabled:
+                    registry.request_scan(repo_id)
+                return {"ok": True, "policy": result}
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/repositories/{repo_id}/remove")
     def remove_repository(repo_id: str, request: Request):
         require_control(request)
-        if _repo_busy(cfg, repo_id):
-            raise HTTPException(status_code=409, detail="wait for running/publish_pending work to finish before removing")
-        try:
-            registry.remove(repo_id)
-            cancelled = _cancel_queued_repo(cfg, repo_id)
-            return {
-                "ok": True,
-                "local_clone_retained": True,
-                "cancelled_queued_tasks": cancelled,
-                "message": "Repository removed from Salamanda management. Local clone and task history were retained.",
-            }
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="repository not found") from exc
+        with mutation_lock:
+            state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+            previous_suspension = state.is_repo_suspended(repo_id)
+            state.set_repo_suspended(repo_id, True)
+            try:
+                if _repo_busy_in_state(state, repo_id):
+                    raise HTTPException(status_code=409, detail="wait for running/publish_pending work to finish before removing")
+                registry.remove(repo_id)
+                cancelled = _cancel_queued_repo_in_state(state, repo_id)
+                return {
+                    "ok": True,
+                    "local_clone_retained": True,
+                    "cancelled_queued_tasks": cancelled,
+                    "message": "Repository removed from Salamanda management. Local clone and task history were retained.",
+                }
+            except KeyError as exc:
+                state.set_repo_suspended(repo_id, previous_suspension)
+                raise HTTPException(status_code=404, detail="repository not found") from exc
+            except HTTPException:
+                state.set_repo_suspended(repo_id, previous_suspension)
+                raise
+            except Exception:
+                state.set_repo_suspended(repo_id, previous_suspension)
+                raise
+            finally:
+                state.close()
 
     return app
 
