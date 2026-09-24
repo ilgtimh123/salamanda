@@ -117,19 +117,25 @@ async function loadRepos() {
     if (!data.repositories.length) { root.innerHTML = '<p class="empty">No repositories. Paste a GitHub repository above to activate one.</p>'; return; }
     root.innerHTML = data.repositories.map(r => {
       const busy = r.running > 0;
-      const scanDisabled = !r.enabled ? ' disabled title="Enable the repository before scanning"' : '';
+      const suspended = !!r.suspended;
+      const scanDisabled = (!r.enabled || suspended)
+        ? ` disabled title="${suspended ? 'Repository is fail-closed suspended; Resume it before scanning' : 'Enable the repository before scanning'}"`
+        : '';
       const mutateDisabled = busy ? ' disabled title="Wait for running/publish_pending work to finish"' : '';
       const policyButton = r.install_policy
         ? `<button class="button" onclick="repoAction('${r.id}','policy/update')">Update policy</button>`
         : `<button class="button good" onclick="prefillRepo('${r.id}')">Adopt policy</button>`;
-      const toggleButton = r.enabled
-        ? `<button class="button warn"${mutateDisabled} onclick="repoAction('${r.id}','disable')">Disable</button>`
-        : `<button class="button good" onclick="repoAction('${r.id}','enable')">Enable</button>`;
+      const toggleButton = suspended
+        ? `<button class="button good" onclick="repoAction('${r.id}','enable')">Resume</button>`
+        : r.enabled
+          ? `<button class="button warn"${mutateDisabled} onclick="repoAction('${r.id}','disable')">Disable</button>`
+          : `<button class="button good" onclick="repoAction('${r.id}','enable')">Enable</button>`;
+      const runtimeState = suspended ? 'Suspended (fail-closed)' : (r.enabled ? 'Active' : 'Disabled');
       const error = r.last_error ? ` · ERROR: ${esc(r.last_error)}` : '';
       return `
       <div class="repo-card" style="display:block">
         <strong>${esc(r.id)}</strong>
-        <span>${esc(r.branch)} · ${r.enabled ? 'Active' : 'Disabled'} · ${esc(r.source)}</span>
+        <span>${esc(r.branch)} · ${runtimeState} · ${esc(r.source)}</span>
         <span>${r.running} running · ${r.queued} queued · ${r.attention} attention</span>
         <span>Policy: ${esc(r.policy.status)}${r.enforce_policy ? ' (enforced)' : ''}</span>
         <small>${esc(r.url)}</small>
