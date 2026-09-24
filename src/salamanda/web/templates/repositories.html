@@ -14,7 +14,7 @@
   <p><label><input id="repo-enforce-policy" type="checkbox" checked> Enforce exact policy acknowledgement, explicit steps, allowed paths, and deterministic evaluators</label></p>
   <div class="top-actions">
     <button class="button" type="button" onclick="validateRepo()">Validate</button>
-    <button class="button good" type="button" onclick="activateRepo()">Validate & Activate</button>
+    <button id="repo-activate-button" class="button good" type="button" onclick="activateRepo()">Validate & Activate</button>
   </div>
   <pre id="repo-result" class="log-block" style="margin-top:1rem;white-space:pre-wrap"></pre>
 </section>
@@ -27,7 +27,9 @@
 {% block scripts %}
 <script>
 const result = document.getElementById('repo-result');
+const activateButton = document.getElementById('repo-activate-button');
 let currentRepos = new Map();
+let lastValidation = null;
 
 function esc(value) {
   return String(value ?? '')
@@ -74,6 +76,8 @@ function prefillRepo(id) {
   document.getElementById('repo-poll').value = r.poll_seconds ?? '';
   document.getElementById('repo-install-policy').checked = true;
   document.getElementById('repo-enforce-policy').checked = true;
+  lastValidation = null;
+  activateButton.textContent = 'Validate & Activate';
   window.scrollTo({top: 0, behavior: 'smooth'});
   showResult(`Loaded ${r.id}. Review settings, then click Validate & Activate to adopt/manage it.`);
 }
@@ -83,18 +87,44 @@ async function validateRepo() {
   try {
     const p = payload();
     const data = await api('/api/repositories/validate', {method:'POST', body:JSON.stringify({url:p.url, branch:p.branch})});
+    lastValidation = data;
     if (!document.getElementById('repo-id').value.trim()) document.getElementById('repo-id').value = data.id;
     if (!document.getElementById('repo-branch').value.trim()) document.getElementById('repo-branch').value = data.branch;
-    showResult(data);
-  } catch (e) { showResult(e.message, true); }
+    if (data.empty) {
+      document.getElementById('repo-install-policy').checked = true;
+      activateButton.textContent = 'Initialize & Activate';
+      showResult(
+        `✓ Repository accessible\n` +
+        `✓ Git authentication OK\n` +
+        `⚠ Empty repository — no commits or branches exist yet\n\n` +
+        `Initial branch: ${data.branch}\n\n` +
+        `Salamanda will create the initial README and managed GPT policy only when you click Initialize & Activate.`
+      );
+    } else {
+      activateButton.textContent = 'Validate & Activate';
+      showResult(data);
+    }
+  } catch (e) {
+    lastValidation = null;
+    activateButton.textContent = 'Validate & Activate';
+    showResult(e.message, true);
+  }
 }
 
 async function activateRepo() {
-  if (!confirm('Activate this repository in Salamanda? If policy installation is enabled, Salamanda will commit and push its managed GPT policy to the selected branch.')) return;
-  showResult('Validating, installing GPT policy, activating, then requesting an immediate scan…');
+  const empty = !!lastValidation?.empty;
+  const question = empty
+    ? 'Initialize this empty repository and activate it in Salamanda? Salamanda will create the first commit on the selected branch with README and its managed GPT policy.'
+    : 'Activate this repository in Salamanda? If policy installation is enabled, Salamanda will commit and push its managed GPT policy to the selected branch.';
+  if (!confirm(question)) return;
+  showResult(empty
+    ? 'Re-validating the empty repository, creating its initial commit, activating, then requesting an immediate scan…'
+    : 'Validating, installing GPT policy, activating, then requesting an immediate scan…');
   try {
     const data = await api('/api/repositories/activate', {method:'POST', body:JSON.stringify(payload())});
     showResult(data);
+    lastValidation = null;
+    activateButton.textContent = 'Validate & Activate';
     await loadRepos();
   } catch (e) { showResult(e.message, true); }
 }
