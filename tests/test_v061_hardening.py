@@ -193,6 +193,19 @@ class ControllerHardeningTests(unittest.TestCase):
             finally:
                 controller.close()
 
+    def test_runtime_mount_guard_fails_closed_if_mount_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            controller = ManagedController(make_cfg(root))
+            try:
+                fake_mount = root / "not-a-real-mount"
+                fake_mount.mkdir()
+                controller._workspace_mountpoint = fake_mount
+                with self.assertRaisesRegex(RuntimeError, "workspace mount disappeared"):
+                    controller._assert_workspace_mount()
+            finally:
+                controller.close()
+
     def test_deferred_remove_is_retried_after_active_repo_finishes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
