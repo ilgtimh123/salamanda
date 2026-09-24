@@ -391,5 +391,5 @@ def run_dashboard(cfg: Config, *, host: str | None = None, port: int | None = No
     except ImportError as exc:
         raise RuntimeError("Dashboard dependencies are not installed. Run: pip install '.[dashboard]'") from exc
     bind_host = host or os.environ.get("SALAMANDA_WEB_HOST", "127.0.0.1")
-    bind_port = int(port or os.environ.get("SALAMANDA_WEB_PORT", "8765"))
+    bind_port = int(port or os.environ.get("SALAMANDA_WEB_PORT", "8770"))
     uvicorn.run(create_app(cfg), host=bind_host, port=bind_port, log_level="info", access_log=False)
