@@ -267,6 +267,16 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
                 "use a different Repository ID or explicitly archive/delete that clone first"
             )
 
+    def assert_registered_identity_compatible(self, repo_id: str, url: str) -> None:
+        existing = self.effective().get(repo_id)
+        if existing is None:
+            return
+        if _canonical_git_url(existing.url) != _canonical_git_url(url):
+            raise ValueError(
+                f"repository ID {repo_id!r} is already registered for {existing.url!r}; "
+                "use a different Repository ID instead of rebinding existing task/state history"
+            )
+
     def validate_candidate(self, repo: ManagedRepo) -> ManagedRepo:
         if not REPO_ID_RE.fullmatch(repo.id):
             raise ValueError(f"unsafe repository id: {repo.id!r}")
@@ -274,6 +284,7 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
         branch = self._validate_branch_name(repo.branch)
         poll_seconds = self._validate_poll_seconds(repo.poll_seconds)
         task_glob = self._validate_task_glob(repo.task_glob)
+        self.assert_registered_identity_compatible(repo.id, normalized)
         self.assert_local_clone_compatible(repo.id, normalized)
         return ManagedRepo(
             id=repo.id,
@@ -305,8 +316,9 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
         branch = self._validate_branch_name(branch)
         poll_seconds = self._validate_poll_seconds(poll_seconds)
         task_glob = self._validate_task_glob(task_glob)
-        self.assert_local_clone_compatible(repo_id, normalized)
         with self._lock:
+            self.assert_registered_identity_compatible(repo_id, normalized)
+            self.assert_local_clone_compatible(repo_id, normalized)
             repos, removed = self._load_snapshot()
             previous = repos.get(repo_id)
             removed.discard(repo_id)
