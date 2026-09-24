@@ -6,7 +6,7 @@ import logging
 import os
 
 from .config import default_config_path, load_config
-from .managed_controller import ManagedController
+from .managed_controller_v062 import ManagedController
 from .state import StateDB
 
 
