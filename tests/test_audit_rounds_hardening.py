@@ -84,6 +84,29 @@ class RegistryIdentityAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "symlink"):
                 safe.ensure_clone()
 
+    def test_clone_parent_symlink_is_rejected_before_git_operations(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp)
+            repos_root = root / "repos"
+            repos_root.symlink_to(Path(outside), target_is_directory=True)
+            clone_root = repos_root / "demo"
+
+            registry = RepositoryRegistry(root)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                registry.upsert(
+                    repo_id="demo",
+                    url="https://github.com/example/demo.git",
+                    branch="main",
+                )
+
+            safe = SafeGitRepo(
+                clone_root,
+                "https://github.com/example/demo.git",
+                "main",
+            )
+            with self.assertRaisesRegex(Exception, "symlink"):
+                safe.ensure_clone()
+
 
 class TaskBranchAuditTests(unittest.TestCase):
     def _write_task(self, root: Path, extra: str) -> Path:
@@ -190,6 +213,81 @@ class DashboardMutationAuditTests(unittest.TestCase):
             try:
                 self.assertFalse(state.is_repo_suspended("demo"))
                 self.assertEqual(state.get_task("demo", "TASK-1").status, "pending")
+            finally:
+                state.close()
+
+    def test_policy_update_scan_failure_after_remote_operation_stays_suspended(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ,
+            {"SALAMANDA_WEB_ALLOWED_HOSTS": "testserver,localhost,127.0.0.1"},
+        ):
+            root = Path(tmp)
+            self._managed_registry(root)
+            app = create_app(make_cfg(root))
+
+            with patch.object(
+                RepositoryRegistry,
+                "install_policy_to_remote",
+                return_value={"changed": True, "commit": "abc", "sha256": "test"},
+            ), patch.object(
+                RepositoryRegistry,
+                "request_scan",
+                side_effect=ValueError("synthetic scan failure"),
+            ):
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/api/repositories/demo/policy/update",
+                        headers={"X-Salamanda-Control": "1"},
+                        json={},
+                    )
+            self.assertEqual(response.status_code, 400, response.text)
+
+            state = ManagedStateDB(root / "state.sqlite3")
+            try:
+                self.assertTrue(state.is_repo_suspended("demo"))
+            finally:
+                state.close()
+
+    def test_activate_failure_after_remote_operation_stays_suspended(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ,
+            {"SALAMANDA_WEB_ALLOWED_HOSTS": "testserver,localhost,127.0.0.1"},
+        ):
+            root = Path(tmp)
+            app = create_app(make_cfg(root))
+            remote = {
+                "url": "https://github.com/example/demo.git",
+                "id": "demo",
+                "branch": "main",
+                "head_sha": "abc",
+            }
+
+            with patch.object(RepositoryRegistry, "validate_remote", return_value=remote), patch.object(
+                RepositoryRegistry,
+                "install_policy_to_remote",
+                return_value={"changed": True, "commit": "abc", "sha256": "test"},
+            ), patch.object(
+                RepositoryRegistry,
+                "upsert",
+                side_effect=OSError("synthetic registry failure"),
+            ):
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/api/repositories/activate",
+                        headers={"X-Salamanda-Control": "1"},
+                        json={
+                            "id": "demo",
+                            "url": "https://github.com/example/demo.git",
+                            "branch": "main",
+                            "enforce_policy": True,
+                            "install_policy": True,
+                        },
+                    )
+            self.assertEqual(response.status_code, 400, response.text)
+
+            state = ManagedStateDB(root / "state.sqlite3")
+            try:
+                self.assertTrue(state.is_repo_suspended("demo"))
             finally:
                 state.close()
 
