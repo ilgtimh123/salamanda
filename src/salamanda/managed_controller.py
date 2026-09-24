@@ -125,6 +125,7 @@ class ManagedController(Controller):
             rejected = 0
             rejected_messages: list[str] = []
             for path in files:
+                task = None
                 try:
                     task = parse_task(path)
                     if not task.is_pending:
@@ -163,6 +164,24 @@ class ManagedController(Controller):
                     message = f"rejected task {path.name}: {type(exc).__name__}: {exc}"
                     rejected_messages.append(message)
                     log.error("%s: %s", rr.cfg.id, message)
+
+                    # A repo can be adopted into policy enforcement while an
+                    # older unmanaged task is already queued in memory. Never
+                    # let that stale snapshot bypass the newly-active policy.
+                    if task is not None and self.registry.policy_required(rr.cfg.id):
+                        key = (rr.cfg.id, task.id)
+                        self._task_specs.pop(key, None)
+                        try:
+                            current = self.state.get_task(*key)
+                        except KeyError:
+                            current = None
+                        if current is not None and current.status in {"pending", "retry"}:
+                            self.state.mark_needs_gpt(
+                                rr.cfg.id,
+                                task.id,
+                                "task rejected by active managed policy; create a new task ID after fixing the policy acknowledgement: "
+                                + str(exc),
+                            )
 
             repo_error = None
             if rejected_messages:
