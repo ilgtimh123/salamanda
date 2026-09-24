@@ -66,8 +66,6 @@ class Controller:
         self._lock = threading.RLock()
 
         enabled = [r for r in cfg.repos if r.enabled]
-        if not enabled:
-            raise ValueError("no enabled repositories")
         now = time.monotonic()
         interval = cfg.controller.stagger_seconds
         if interval <= 0:
@@ -240,7 +238,6 @@ class Controller:
                             or current.status == "publish_pending"
                         )
                     ):
-                        # Preserve recoverable execution/publication state.
                         log.warning(
                             "preserving recoverable plan repo=%s task=%s status=%s",
                             key[0],
