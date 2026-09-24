@@ -384,6 +384,26 @@ class DashboardMutationAuditTests(unittest.TestCase):
             finally:
                 state.close()
 
+    def test_repository_api_exposes_fail_closed_suspension(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ,
+            {"SALAMANDA_WEB_ALLOWED_HOSTS": "testserver,localhost,127.0.0.1"},
+        ):
+            root = Path(tmp)
+            self._managed_registry(root)
+            state = ManagedStateDB(root / "state.sqlite3")
+            try:
+                state.set_repo_suspended("demo", True)
+            finally:
+                state.close()
+
+            app = create_app(make_cfg(root))
+            with TestClient(app) as client:
+                response = client.get("/api/repositories")
+            self.assertEqual(response.status_code, 200, response.text)
+            row = next(item for item in response.json()["repositories"] if item["id"] == "demo")
+            self.assertTrue(row["suspended"])
+
     def test_enable_failure_after_registry_commit_stays_suspended(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             os.environ,
