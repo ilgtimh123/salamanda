@@ -160,8 +160,6 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
     def revision(self) -> tuple[int, int, int]:
         try:
             stat = self.path.stat()
-            # os.replace() gives each registry generation a new inode. Including
-            # it prevents same-size/same-timestamp replacements being missed.
             return stat.st_ino, stat.st_mtime_ns, stat.st_size
         except FileNotFoundError:
             return 0, 0, 0
@@ -225,27 +223,49 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             raise ValueError("task_glob may not escape the repository with '..'")
         return value
 
-    def validate_remote(self, value: str, branch: str | None = None) -> dict[str, str]:
-        url = self.normalize_url(value)
-        output = self._run(["git", "ls-remote", "--symref", url, "HEAD"], timeout=60)
+    def _remote_snapshot(self, url: str) -> dict[str, Any]:
+        output = self._run(
+            ["git", "ls-remote", "--symref", url, "HEAD", "refs/heads/*"],
+            timeout=60,
+        )
         default_branch = ""
         head_sha = ""
+        heads: dict[str, str] = {}
         for line in output.splitlines():
             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
                 default_branch = line.split("ref: refs/heads/", 1)[1].split("\t", 1)[0]
-            elif line.endswith("\tHEAD") and not line.startswith("ref:"):
-                head_sha = line.split("\t", 1)[0]
-        chosen = self._validate_branch_name(branch or default_branch or "main")
-        branch_output = self._run(
-            ["git", "ls-remote", "--heads", url, f"refs/heads/{chosen}"], timeout=60
+                continue
+            if "\t" not in line:
+                continue
+            sha, ref = line.split("\t", 1)
+            if ref == "HEAD":
+                head_sha = sha
+            elif ref.startswith("refs/heads/"):
+                heads[ref.removeprefix("refs/heads/")] = sha
+        return {
+            "default_branch": default_branch,
+            "head_sha": head_sha,
+            "heads": heads,
+            "empty": not heads,
+        }
+
+    def validate_remote(self, value: str, branch: str | None = None) -> dict[str, Any]:
+        url = self.normalize_url(value)
+        snapshot = self._remote_snapshot(url)
+        chosen = self._validate_branch_name(
+            str(branch or snapshot["default_branch"] or "main")
         )
-        if not branch_output.strip():
+        if not snapshot["empty"] and chosen not in snapshot["heads"]:
             raise ValueError(f"branch {chosen!r} does not exist or is inaccessible")
+        head_sha = snapshot["heads"].get(chosen) or snapshot["head_sha"] or ""
         return {
             "url": url,
             "id": self.derive_id(url),
             "branch": chosen,
             "head_sha": head_sha,
+            "empty": bool(snapshot["empty"]),
+            "status": "empty" if snapshot["empty"] else "ready",
+            "requires_initialization": bool(snapshot["empty"]),
         }
 
     def assert_local_clone_compatible(self, repo_id: str, url: str) -> None:
@@ -304,6 +324,13 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
         task_glob = self._validate_task_glob(repo.task_glob)
         self.assert_registered_identity_compatible(repo.id, normalized)
         self.assert_local_clone_compatible(repo.id, normalized)
+        if not repo.install_policy:
+            remote = self.validate_remote(normalized, branch)
+            if remote["empty"]:
+                raise ValueError(
+                    "empty repository requires initialization; keep Install/update "
+                    "GPT_MUST_READ_BEFORE_DOING enabled for the first activation"
+                )
         return ManagedRepo(
             id=repo.id,
             url=normalized,
@@ -403,10 +430,6 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             repos, removed = self._load_snapshot()
             if repo_id not in effective and repo_id not in repos:
                 raise KeyError(repo_id)
-            # Keep the managed record as an identity tombstone. `removed`
-            # excludes it from effective runtime state, while retaining URL and
-            # task/history ownership so the same logical ID cannot later be
-            # rebound to a different repository merely because no clone exists.
             if repo_id not in repos:
                 bootstrap = next((repo for repo in self.bootstrap if repo.id == repo_id), None)
                 if bootstrap is not None:
@@ -500,10 +523,121 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
         prefix = existing.rstrip()
         return (prefix + "\n\n" if prefix else "") + block + "\n"
 
+    def _management_root(self) -> Path:
+        root = self.workspace / "management"
+        if root.is_symlink():
+            raise ValueError(
+                f"refusing symlinked Salamanda management directory: {root}"
+            )
+        root.mkdir(parents=True, exist_ok=True)
+        if root.is_symlink():
+            raise ValueError(
+                f"refusing symlinked Salamanda management directory: {root}"
+            )
+        return root
+
+    def _write_policy_files(self, root: Path) -> None:
+        managed_policy = root / POLICY_RELATIVE_PATH
+        managed_policy.parent.mkdir(parents=True, exist_ok=True)
+        managed_policy.write_text(GPT_POLICY_TEXT, encoding="utf-8")
+
+        meta = root / POLICY_META_PATH
+        meta.write_text(
+            json.dumps(
+                {
+                    "rule": POLICY_NAME,
+                    "version": POLICY_VERSION,
+                    "sha256": self.policy_hash,
+                    "managed_by": "Salamanda",
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        context = root / PROJECT_CONTEXT_PATH
+        if not context.exists():
+            context.parent.mkdir(parents=True, exist_ok=True)
+            context.write_text(PROJECT_CONTEXT_TEMPLATE, encoding="utf-8")
+
+        root_policy = root / ROOT_POLICY_PATH
+        existing = (
+            root_policy.read_text(encoding="utf-8", errors="replace")
+            if root_policy.exists()
+            else ""
+        )
+        root_policy.write_text(self._merge_root_policy(existing), encoding="utf-8")
+
+    def initialize_empty_remote(self, repo: ManagedRepo) -> dict[str, Any]:
+        repo = self.validate_candidate(repo)
+        if not repo.install_policy:
+            raise ValueError(
+                "empty repository initialization requires Install/update GPT policy enabled"
+            )
+
+        snapshot = self._remote_snapshot(repo.url)
+        if snapshot["heads"]:
+            raise ValueError(
+                "repository is no longer empty; validate it again before activation"
+            )
+
+        management_root = self._management_root()
+        with tempfile.TemporaryDirectory(
+            prefix=f"bootstrap-{repo.id}-", dir=management_root
+        ) as tmp_name:
+            root = Path(tmp_name)
+            self._run(["git", "init"], cwd=root)
+            self._run(["git", "checkout", "-b", repo.branch], cwd=root)
+            self._run(["git", "config", "user.name", "Salamanda Manager"], cwd=root)
+            self._run(
+                ["git", "config", "user.email", "salamanda-manager@localhost"],
+                cwd=root,
+            )
+            self._run(["git", "remote", "add", "origin", repo.url], cwd=root)
+
+            readme = root / "README.md"
+            readme.write_text(
+                f"# {repo.id}\n\nRepository initialized by Salamanda.\n",
+                encoding="utf-8",
+            )
+            self._write_policy_files(root)
+
+            self._run(["git", "add", "-A", "--", "."], cwd=root)
+            self._run(
+                ["git", "commit", "-m", "chore: initialize repository for Salamanda"],
+                cwd=root,
+                timeout=180,
+            )
+
+            latest = self._remote_snapshot(repo.url)
+            if latest["heads"]:
+                raise ValueError(
+                    "repository changed while Salamanda was preparing the initial commit; "
+                    "nothing was pushed, validate it again"
+                )
+
+            self._run(
+                ["git", "push", "origin", f"HEAD:refs/heads/{repo.branch}"],
+                cwd=root,
+                timeout=600,
+            )
+            commit = self._run(["git", "rev-parse", "HEAD"], cwd=root).strip()
+            return {
+                "changed": True,
+                "initialized": True,
+                "branch": repo.branch,
+                "commit": commit,
+                "sha256": self.policy_hash,
+            }
+
     def install_policy_to_remote(self, repo: ManagedRepo) -> dict[str, Any]:
         repo = self.validate_candidate(repo)
-        management_root = self.workspace / "management"
-        management_root.mkdir(parents=True, exist_ok=True)
+        remote = self.validate_remote(repo.url, repo.branch)
+        if remote["empty"]:
+            return self.initialize_empty_remote(repo)
+
+        management_root = self._management_root()
         with tempfile.TemporaryDirectory(prefix=f"policy-{repo.id}-", dir=management_root) as tmp_name:
             root = Path(tmp_name)
             self._run(
@@ -513,33 +647,7 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             self._run(["git", "config", "user.name", "Salamanda Manager"], cwd=root)
             self._run(["git", "config", "user.email", "salamanda-manager@localhost"], cwd=root)
 
-            managed_policy = root / POLICY_RELATIVE_PATH
-            managed_policy.parent.mkdir(parents=True, exist_ok=True)
-            managed_policy.write_text(GPT_POLICY_TEXT, encoding="utf-8")
-
-            meta = root / POLICY_META_PATH
-            meta.write_text(
-                json.dumps(
-                    {
-                        "rule": POLICY_NAME,
-                        "version": POLICY_VERSION,
-                        "sha256": self.policy_hash,
-                        "managed_by": "Salamanda",
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
-            context = root / PROJECT_CONTEXT_PATH
-            if not context.exists():
-                context.parent.mkdir(parents=True, exist_ok=True)
-                context.write_text(PROJECT_CONTEXT_TEMPLATE, encoding="utf-8")
-
-            root_policy = root / ROOT_POLICY_PATH
-            existing = root_policy.read_text(encoding="utf-8", errors="replace") if root_policy.exists() else ""
-            root_policy.write_text(self._merge_root_policy(existing), encoding="utf-8")
+            self._write_policy_files(root)
 
             self._run(
                 [
@@ -568,4 +676,9 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
                 )
                 self._run(["git", "push", "origin", f"HEAD:{repo.branch}"], cwd=root, timeout=600)
             commit = self._run(["git", "rev-parse", "HEAD"], cwd=root).strip()
-            return {"changed": changed, "commit": commit, "sha256": self.policy_hash}
+            return {
+                "changed": changed,
+                "initialized": False,
+                "commit": commit,
+                "sha256": self.policy_hash,
+            }
