@@ -39,8 +39,6 @@ class ManagedStateDB(StateDB):
             if task is None:
                 return False
             status = str(task["status"])
-            if status in {"running", "publish_pending", "completed", "cancelled", "spec_conflict"}:
-                return False
 
             step_attempts = self._conn.execute(
                 "SELECT COALESCE(SUM(attempts),0) AS n FROM step_state WHERE repo_id=? AND task_id=?",
@@ -53,7 +51,7 @@ class ManagedStateDB(StateDB):
                 and no_step_started
                 and "preflight failed" in prior_error.lower()
             )
-            if status == "needs_gpt" and not migrate_preflight:
+            if status not in {"pending", "retry", "waiting_input"} and not migrate_preflight:
                 return False
 
             attempts = 0 if migrate_preflight else int(task["attempts"])
