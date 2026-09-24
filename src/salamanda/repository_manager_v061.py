@@ -50,10 +50,10 @@ class SafeGitRepo(GitRepo):
     """GitRepo that refuses to operate on a clone belonging to another remote."""
 
     def ensure_clone(self) -> None:
-        if self.root.is_symlink():
+        if self.root.parent.is_symlink() or self.root.is_symlink():
             raise GitError(
                 f"refusing Salamanda clone path symlink: {self.root}; "
-                "managed clone roots must be real directories inside the workspace"
+                "managed clone roots and their repos parent must be real directories inside the workspace"
             )
         if (self.root / ".git").exists():
             current = git_run(["git", "remote", "get-url", "origin"], cwd=self.root).strip()
@@ -246,10 +246,11 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
     def assert_local_clone_compatible(self, repo_id: str, url: str) -> None:
         if not REPO_ID_RE.fullmatch(repo_id):
             raise ValueError(f"unsafe repository id: {repo_id!r}")
-        root = self.workspace / "repos" / repo_id
-        if root.is_symlink():
+        repos_root = self.workspace / "repos"
+        root = repos_root / repo_id
+        if repos_root.is_symlink() or root.is_symlink():
             raise ValueError(
-                f"local workspace collision: {root} is a symlink; managed clone roots must be real directories"
+                f"local workspace collision: {root} uses a symlinked clone path; managed clone roots and their repos parent must be real directories"
             )
         if not root.exists():
             return
