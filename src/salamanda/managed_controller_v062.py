@@ -4,27 +4,22 @@ import logging
 
 from .environment_audit import audit_notice, audit_repository, write_audit
 from .managed_controller import ManagedController as _ManagedController
-from .repository_manager_v061 import RepositoryRegistry
+from .repository_manager_v062 import RepositoryRegistry
 
 
 log = logging.getLogger("salamanda")
 
 
 class ManagedController(_ManagedController):
-    """Managed controller with repository-level environment auditing.
-
-    The v0.6.1 controller remains the execution core. This layer audits local
-    runtime prerequisites after every repository fetch/scan and writes a
-    separate atomic claim control when deterministic execution inputs are
-    missing. Warnings never expose environment values.
-    """
+    """Managed controller with environment auditing and policy-v2 registry."""
 
     registry_class = RepositoryRegistry
 
     def __init__(self, cfg):
         super().__init__(cfg)
-        # Keep the registry implementation swappable without duplicating the
-        # hardened controller. Policy v2 replaces this class in the next commit.
+        # v0.6.1 constructs its hardened registry directly. Replace only the
+        # registry layer so execution/recovery behavior remains unchanged while
+        # policy v2 becomes authoritative for subsequent scans.
         if self.registry.__class__ is not self.registry_class:
             self.registry = self.registry_class(
                 cfg.controller.workspace_root,
