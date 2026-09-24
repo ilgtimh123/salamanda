@@ -9,7 +9,7 @@ WorkingDirectory=CHANGE_ME_PROJECT_DIR
 Environment=PYTHONUNBUFFERED=1
 Environment=SALAMANDA_CONFIG=CHANGE_ME_CONFIG
 Environment=SALAMANDA_WEB_HOST=127.0.0.1
-Environment=SALAMANDA_WEB_PORT=8765
+Environment=SALAMANDA_WEB_PORT=8770
 ExecStart=CHANGE_ME_VENV/bin/salamanda web
 Restart=on-failure
 RestartSec=5
