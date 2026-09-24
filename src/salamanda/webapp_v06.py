@@ -63,6 +63,35 @@ def _control_request_allowed(headers: Mapping[str, str]) -> bool:
     return headers.get("x-salamanda-control") == "1"
 
 
+def _find_mountpoint(path: Path) -> Path:
+    current = path.resolve()
+    while not current.is_mount():
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return current
+
+
+def _assert_workspace_mount(mountpoint: Path, expected_device: int) -> None:
+    try:
+        if not mountpoint.is_mount():
+            raise RuntimeError(
+                f"workspace mount disappeared: {mountpoint}; refusing dashboard state access"
+            )
+        current_device = mountpoint.stat().st_dev
+    except OSError as exc:
+        raise RuntimeError(
+            f"workspace mount is unavailable: {mountpoint}; refusing dashboard state access"
+        ) from exc
+    if current_device != expected_device:
+        raise RuntimeError(
+            "workspace mount device changed: "
+            f"{mountpoint} expected_dev={expected_device} current_dev={current_device}; "
+            "refusing dashboard state access"
+        )
+
+
 def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]]:
     state = StateDB(cfg.controller.workspace_root / "state.sqlite3")
     try:
@@ -141,11 +170,13 @@ def _bool_field(payload: dict[str, Any], name: str, default: bool) -> bool:
 def create_app(cfg: Config):
     try:
         from fastapi import HTTPException, Request
-        from fastapi.responses import HTMLResponse
+        from fastapi.responses import HTMLResponse, JSONResponse
         from fastapi.templating import Jinja2Templates
     except ImportError as exc:
         raise RuntimeError("Dashboard dependencies are not installed. Run: pip install '.[dashboard]'") from exc
 
+    workspace_mountpoint = _find_mountpoint(cfg.controller.workspace_root)
+    workspace_mount_device = workspace_mountpoint.stat().st_dev
     registry = RepositoryRegistry(cfg.controller.workspace_root, cfg.repos)
     mutation_lock = threading.RLock()
     dynamic_cfg = _DynamicConfigProxy(cfg, registry)
@@ -153,8 +184,21 @@ def create_app(cfg: Config):
     # Base dashboard keeps a persistent StateDB. Wrap it so its overview/tasks
     # reflect the live registry while retaining historical rows on disk.
     app.state.dashboard.state = _RegistryFilteredState(app.state.dashboard.state, registry)
+    app.state.workspace_mountpoint = workspace_mountpoint
+    app.state.workspace_mount_device = workspace_mount_device
     app.version = "0.6.1"
     templates = Jinja2Templates(directory=str(Path(__file__).with_name("web") / "templates"))
+
+    @app.middleware("http")
+    async def workspace_mount_guard(request: Request, call_next):
+        try:
+            _assert_workspace_mount(
+                app.state.workspace_mountpoint,
+                app.state.workspace_mount_device,
+            )
+        except RuntimeError as exc:
+            return JSONResponse(status_code=503, content={"detail": str(exc)})
+        return await call_next(request)
 
     def require_control(request: Request) -> None:
         if not _control_request_allowed(request.headers):
@@ -200,6 +244,10 @@ def create_app(cfg: Config):
                 policy_result = None
                 if install_policy:
                     policy_result = registry.install_policy_to_remote(candidate)
+                _assert_workspace_mount(
+                    app.state.workspace_mountpoint,
+                    app.state.workspace_mount_device,
+                )
                 repo = registry.upsert(
                     repo_id=candidate.id,
                     url=candidate.url,
@@ -218,6 +266,10 @@ def create_app(cfg: Config):
                     "policy": policy_result,
                 }
             except Exception:
+                _assert_workspace_mount(
+                    app.state.workspace_mountpoint,
+                    app.state.workspace_mount_device,
+                )
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             finally:
@@ -344,6 +396,10 @@ def create_app(cfg: Config):
                 raise HTTPException(status_code=409, detail="wait for running/publish_pending work to finish before updating policy")
             try:
                 result = registry.install_policy_to_remote(repo)
+                _assert_workspace_mount(
+                    app.state.workspace_mountpoint,
+                    app.state.workspace_mount_device,
+                )
                 if repo.enabled:
                     registry.request_scan(repo_id)
                 return {"ok": True, "policy": result}
