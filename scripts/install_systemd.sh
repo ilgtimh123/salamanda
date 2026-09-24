@@ -53,6 +53,6 @@
     echo "  $SERVICE"
     echo "  $WEB_SERVICE"
     echo "Linger enabled for: $USER_NAME"
-    echo "Dashboard: http://127.0.0.1:8765"
+    echo "Dashboard: http://127.0.0.1:8770"
     echo "Controller: systemctl --user status salamanda --no-pager"
     echo "Dashboard:  systemctl --user status salamanda-web --no-pager"

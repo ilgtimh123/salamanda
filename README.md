@@ -319,4 +319,4 @@ pip install -e '.[dashboard]'
 salamanda --config config.toml web
 ```
 
-It defaults to `http://127.0.0.1:8765` and provides overview, queue/task inspection, health/progress, logs/artifacts, Attention, server/resource metrics, SSE live updates, `/api/gpt/summary`, and narrow safe controls. See [`docs/DASHBOARD.md`](docs/DASHBOARD.md).
+It defaults to `http://127.0.0.1:8770` and provides overview, queue/task inspection, health/progress, logs/artifacts, Attention, server/resource metrics, SSE live updates, `/api/gpt/summary`, and narrow safe controls. See [`docs/DASHBOARD.md`](docs/DASHBOARD.md).

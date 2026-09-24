@@ -89,6 +89,26 @@ class RepositoryRegistryHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "origin does not match"):
                 safe.ensure_clone()
 
+    def test_registered_id_cannot_be_rebound_before_clone_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = RepositoryRegistry(Path(tmp))
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/old.git",
+                branch="main",
+            )
+            self.assertFalse((Path(tmp) / "repos" / "demo").exists())
+            with self.assertRaisesRegex(ValueError, "already registered"):
+                registry.upsert(
+                    repo_id="demo",
+                    url="https://github.com/another-owner/new.git",
+                    branch="main",
+                )
+            self.assertEqual(
+                registry.get("demo").url,
+                "https://github.com/example/old.git",
+            )
+
     def test_root_policy_block_preserves_user_content_and_is_idempotent(self):
         original = "# Project rules\n\nKeep this user-owned rule.\n"
         merged = RepositoryRegistry._merge_root_policy(original)
@@ -173,6 +193,19 @@ class ControllerHardeningTests(unittest.TestCase):
             finally:
                 controller.close()
 
+    def test_runtime_mount_guard_fails_closed_if_mount_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            controller = ManagedController(make_cfg(root))
+            try:
+                fake_mount = root / "not-a-real-mount"
+                fake_mount.mkdir()
+                controller._workspace_mountpoint = fake_mount
+                with self.assertRaisesRegex(RuntimeError, "workspace mount disappeared"):
+                    controller._assert_workspace_mount()
+            finally:
+                controller.close()
+
     def test_deferred_remove_is_retried_after_active_repo_finishes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -199,6 +232,47 @@ class ControllerHardeningTests(unittest.TestCase):
                 controller._sync_managed_repositories()
                 self.assertNotIn("demo", controller.repos)
                 self.assertEqual(controller._registry_revision, new_revision)
+            finally:
+                controller.close()
+
+    def test_branch_change_invalidates_queued_snapshot_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(
+                root,
+                (
+                    RepoConfig(
+                        id="demo",
+                        url="https://github.com/example/demo.git",
+                        branch="main",
+                    ),
+                ),
+            )
+            controller = ManagedController(cfg)
+            try:
+                controller.state.upsert_discovered(
+                    "demo", "TASK-STALE", "hash", "agent/TASK-STALE"
+                )
+                controller._task_specs[("demo", "TASK-STALE")] = object()
+
+                controller.registry.upsert(
+                    repo_id="demo",
+                    url="https://github.com/example/demo.git",
+                    branch="feature/safe-switch",
+                )
+                controller._sync_managed_repositories()
+
+                self.assertEqual(
+                    controller.repos["demo"].cfg.branch,
+                    "feature/safe-switch",
+                )
+                self.assertNotIn(("demo", "TASK-STALE"), controller._task_specs)
+                self.assertEqual(
+                    controller.state.get_task("demo", "TASK-STALE").status,
+                    "needs_gpt",
+                )
+                controller._dispatch()
+                self.assertEqual(controller.active, {})
             finally:
                 controller.close()
 

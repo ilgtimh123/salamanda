@@ -45,6 +45,24 @@ class WebAppV06RouteTests(unittest.TestCase):
             self.assertEqual(response.status_code, 403)
             self.assertNotIn('"loc":["query","request"]', response.text)
 
+    def test_dashboard_fails_closed_after_workspace_mount_loss(self):
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(self._config(root))
+            fake_mount = root / "not-a-real-mount"
+            fake_mount.mkdir()
+            app.state.workspace_mountpoint = fake_mount
+
+            with TestClient(app) as client:
+                response = client.get(
+                    "/api/repositories",
+                    headers={"host": "127.0.0.1"},
+                )
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("workspace mount disappeared", response.text)
+
 
 if __name__ == "__main__":
     unittest.main()

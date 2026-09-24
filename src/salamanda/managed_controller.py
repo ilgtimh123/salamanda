@@ -23,6 +23,15 @@ class ManagedController(Controller):
         merged = replace(cfg, repos=self.registry.effective_configs())
         super().__init__(merged)
 
+        # Capture the filesystem that actually owns the workspace. The server
+        # also has an ExecStartPre mount guard, but that only protects startup.
+        # This runtime guard prevents a later unmount from redirecting writes
+        # into the underlying root filesystem at the same path.
+        self._workspace_mountpoint = self._find_mountpoint(
+            self.cfg.controller.workspace_root
+        )
+        self._workspace_mount_device = self._workspace_mountpoint.stat().st_dev
+
         # Use managed-state claims after base recovery has loaded immutable task
         # snapshots and reserved any persisted running-step resources.
         self.state.close()
@@ -44,6 +53,35 @@ class ManagedController(Controller):
         }
 
     @staticmethod
+    def _find_mountpoint(path):
+        current = path.resolve()
+        while not current.is_mount():
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+        return current
+
+    def _assert_workspace_mount(self) -> None:
+        mountpoint = self._workspace_mountpoint
+        try:
+            if not mountpoint.is_mount():
+                raise RuntimeError(
+                    f"workspace mount disappeared: {mountpoint}; refusing filesystem/state writes"
+                )
+            current_device = mountpoint.stat().st_dev
+        except OSError as exc:
+            raise RuntimeError(
+                f"workspace mount is unavailable: {mountpoint}; refusing filesystem/state writes"
+            ) from exc
+        if current_device != self._workspace_mount_device:
+            raise RuntimeError(
+                "workspace mount device changed: "
+                f"{mountpoint} expected_dev={self._workspace_mount_device} "
+                f"current_dev={current_device}; refusing filesystem/state writes"
+            )
+
+    @staticmethod
     def _same_repo_config(a, b) -> bool:
         return (
             a.url == b.url
@@ -53,6 +91,48 @@ class ManagedController(Controller):
             and a.task_glob == b.task_glob
             and a.agent_command == b.agent_command
         )
+
+    @staticmethod
+    def _execution_context_changes(a, b) -> tuple[str, ...]:
+        """Return fields whose change can make an already-queued task stale."""
+        fields = ("url", "branch", "task_glob", "agent_command")
+        return tuple(field for field in fields if getattr(a, field) != getattr(b, field))
+
+    def _invalidate_stale_queued_tasks(self, repo_id: str, previous, current) -> int:
+        """Fail closed when queued work was discovered under another repo context.
+
+        A pending/retry row is tied to the immutable TaskSpec snapshot that was
+        discovered under the old URL/branch/task glob. Reusing that snapshot
+        after one of those fields changes can execute work that is no longer
+        present on the configured branch. Move such rows to ``needs_gpt`` and
+        discard the in-memory snapshot before the new runtime can dispatch.
+        """
+        changes = self._execution_context_changes(previous, current)
+        if not changes:
+            return 0
+
+        reason = (
+            "repository execution context changed while task was queued "
+            f"({', '.join(changes)}); stale task snapshot invalidated. "
+            "Re-scan the configured branch and create a new task ID if the work is still required."
+        )
+        invalidated = 0
+        for row in self.state.snapshot().get("tasks", []):
+            if row.get("repo_id") != repo_id or row.get("status") not in {"pending", "retry"}:
+                continue
+            task_id = str(row["task_id"])
+            self._task_specs.pop((repo_id, task_id), None)
+            self.state.mark_needs_gpt(repo_id, task_id, reason)
+            invalidated += 1
+
+        if invalidated:
+            log.warning(
+                "invalidated %d stale queued task(s) after repository context change repo=%s fields=%s",
+                invalidated,
+                repo_id,
+                ",".join(changes),
+            )
+        return invalidated
 
     def _sync_managed_repositories(self) -> None:
         revision = self.registry.revision()
@@ -97,6 +177,7 @@ class ManagedController(Controller):
                     deferred = True
                     log.info("deferring repository update while task is active repo=%s", repo_id)
                 else:
+                    self._invalidate_stale_queued_tasks(repo_id, current.cfg, rc)
                     git = SafeGitRepo(
                         self.cfg.controller.workspace_root / "repos" / rc.id,
                         rc.url,
@@ -118,6 +199,7 @@ class ManagedController(Controller):
             self._registry_revision = revision
 
     def scan_repo(self, rr: RepoRuntime) -> None:
+        self._assert_workspace_mount()
         try:
             sha = rr.git.fetch_and_ff()
             files = sorted(rr.git.root.glob(rr.cfg.task_glob))
@@ -125,6 +207,7 @@ class ManagedController(Controller):
             rejected = 0
             rejected_messages: list[str] = []
             for path in files:
+                self._assert_workspace_mount()
                 task = None
                 try:
                     task = parse_task(path)
@@ -186,6 +269,7 @@ class ManagedController(Controller):
             repo_error = None
             if rejected_messages:
                 repo_error = "\n".join(rejected_messages[-10:])[-20000:]
+            self._assert_workspace_mount()
             self.state.update_repo(rr.cfg.id, sha, repo_error)
             log.info(
                 "scan repo=%s sha=%s tasks=%d accepted=%d rejected=%d",
@@ -196,6 +280,9 @@ class ManagedController(Controller):
                 rejected,
             )
         except Exception as exc:
+            # If the filesystem disappeared during a scan, fail closed instead
+            # of attempting to record the error on the wrong backing device.
+            self._assert_workspace_mount()
             self.state.update_repo(rr.cfg.id, None, str(exc))
             log.exception("scan failed repo=%s: %s", rr.cfg.id, exc)
 
@@ -208,6 +295,7 @@ class ManagedController(Controller):
         )
         try:
             while True:
+                self._assert_workspace_mount()
                 self._sync_managed_repositories()
                 now = time.monotonic()
                 for rr in list(self.repos.values()):
@@ -220,12 +308,16 @@ class ManagedController(Controller):
                 # A dashboard mutation can arrive during a slow network scan.
                 # Re-sync immediately before dispatch so removed/disabled repos
                 # are not given fresh work from stale runtime state.
+                self._assert_workspace_mount()
                 self._sync_managed_repositories()
+                self._assert_workspace_mount()
                 self._dispatch()
                 time.sleep(self.cfg.controller.scan_tick_seconds)
         finally:
             self.close()
 
     def run_once(self) -> None:
+        self._assert_workspace_mount()
         self._sync_managed_repositories()
+        self._assert_workspace_mount()
         super().run_once()
