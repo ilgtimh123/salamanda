@@ -46,6 +46,11 @@ def _canonical_git_url(value: str) -> str:
     return value
 
 
+def _canonical_branch_name(value: str | None) -> str:
+    text = str(value or "").strip()
+    return text.removeprefix("refs/heads/")
+
+
 class SafeGitRepo(GitRepo):
     """GitRepo that refuses to operate on a clone belonging to another remote."""
 
@@ -461,6 +466,24 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             "sha256": self.policy_hash,
             "actual_sha256": actual,
         }
+
+    def validate_task_policy(self, repo_id: str, repo_root: Path, task_path: Path, task: Any) -> None:
+        super().validate_task_policy(repo_id, repo_root, task_path, task)
+        if not self.policy_required(repo_id):
+            return
+
+        repo = self.effective().get(repo_id)
+        result_branch = _canonical_branch_name(getattr(task, "result_branch", ""))
+        protected_branches = {
+            _canonical_branch_name(getattr(task, "base_branch", None)),
+            _canonical_branch_name(repo.branch if repo is not None else None),
+        }
+        protected_branches.discard("")
+        if result_branch in protected_branches:
+            raise ValueError(
+                "managed task result_branch must be a separate branch and may not equal "
+                "the configured/base source branch"
+            )
 
     @staticmethod
     def _merge_root_policy(existing: str) -> str:
