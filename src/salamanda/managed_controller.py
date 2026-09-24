@@ -81,6 +81,19 @@ class ManagedController(Controller):
                 f"current_dev={current_device}; refusing filesystem/state writes"
             )
 
+    def _reap(self) -> None:
+        # Base _reap can write failure/recovery state. Guard it as well as the
+        # outer managed loop so run_once and future callers cannot bypass the
+        # workspace mount fail-closed invariant.
+        self._assert_workspace_mount()
+        super()._reap()
+
+    def _dispatch(self) -> None:
+        # claim_task mutates SQLite before submitting work; never let a direct
+        # call or run_once claim work after the workspace mount has disappeared.
+        self._assert_workspace_mount()
+        super()._dispatch()
+
     @staticmethod
     def _same_repo_config(a, b) -> bool:
         return (

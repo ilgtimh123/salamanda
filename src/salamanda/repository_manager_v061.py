@@ -46,10 +46,20 @@ def _canonical_git_url(value: str) -> str:
     return value
 
 
+def _canonical_branch_name(value: str | None) -> str:
+    text = str(value or "").strip()
+    return text.removeprefix("refs/heads/")
+
+
 class SafeGitRepo(GitRepo):
     """GitRepo that refuses to operate on a clone belonging to another remote."""
 
     def ensure_clone(self) -> None:
+        if self.root.parent.is_symlink() or self.root.is_symlink():
+            raise GitError(
+                f"refusing Salamanda clone path symlink: {self.root}; "
+                "managed clone roots and their repos parent must be real directories inside the workspace"
+            )
         if (self.root / ".git").exists():
             current = git_run(["git", "remote", "get-url", "origin"], cwd=self.root).strip()
             if _canonical_git_url(current) != _canonical_git_url(self.url):
@@ -241,7 +251,12 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
     def assert_local_clone_compatible(self, repo_id: str, url: str) -> None:
         if not REPO_ID_RE.fullmatch(repo_id):
             raise ValueError(f"unsafe repository id: {repo_id!r}")
-        root = self.workspace / "repos" / repo_id
+        repos_root = self.workspace / "repos"
+        root = repos_root / repo_id
+        if repos_root.is_symlink() or root.is_symlink():
+            raise ValueError(
+                f"local workspace collision: {root} uses a symlinked clone path; managed clone roots and their repos parent must be real directories"
+            )
         if not root.exists():
             return
         if not (root / ".git").exists():
@@ -268,7 +283,10 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             )
 
     def assert_registered_identity_compatible(self, repo_id: str, url: str) -> None:
-        existing = self.effective().get(repo_id)
+        managed, _ = self._load_snapshot()
+        existing = managed.get(repo_id)
+        if existing is None:
+            existing = next((repo for repo in self.bootstrap if repo.id == repo_id), None)
         if existing is None:
             return
         if _canonical_git_url(existing.url) != _canonical_git_url(url):
@@ -385,7 +403,24 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             repos, removed = self._load_snapshot()
             if repo_id not in effective and repo_id not in repos:
                 raise KeyError(repo_id)
-            repos.pop(repo_id, None)
+            # Keep the managed record as an identity tombstone. `removed`
+            # excludes it from effective runtime state, while retaining URL and
+            # task/history ownership so the same logical ID cannot later be
+            # rebound to a different repository merely because no clone exists.
+            if repo_id not in repos:
+                bootstrap = next((repo for repo in self.bootstrap if repo.id == repo_id), None)
+                if bootstrap is not None:
+                    repos[repo_id] = ManagedRepo(
+                        id=bootstrap.id,
+                        url=bootstrap.url,
+                        branch=bootstrap.branch,
+                        enabled=False,
+                        poll_seconds=bootstrap.poll_seconds,
+                        task_glob=bootstrap.task_glob,
+                        enforce_policy=False,
+                        install_policy=False,
+                        updated_at=time.time(),
+                    )
             removed.add(repo_id)
             self._save_snapshot(repos, removed)
 
@@ -431,6 +466,24 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
             "sha256": self.policy_hash,
             "actual_sha256": actual,
         }
+
+    def validate_task_policy(self, repo_id: str, repo_root: Path, task_path: Path, task: Any) -> None:
+        super().validate_task_policy(repo_id, repo_root, task_path, task)
+        if not self.policy_required(repo_id):
+            return
+
+        repo = self.effective().get(repo_id)
+        result_branch = _canonical_branch_name(getattr(task, "result_branch", ""))
+        protected_branches = {
+            _canonical_branch_name(getattr(task, "base_branch", None)),
+            _canonical_branch_name(repo.branch if repo is not None else None),
+        }
+        protected_branches.discard("")
+        if result_branch in protected_branches:
+            raise ValueError(
+                "managed task result_branch must be a separate branch and may not equal "
+                "the configured/base source branch"
+            )
 
     @staticmethod
     def _merge_root_policy(existing: str) -> str:

@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import re
+import subprocess
 import tomllib
 
 
@@ -129,6 +130,26 @@ def _validate_relative_dir(path: Path, value: str, *, field: str) -> str:
     if candidate.is_absolute() or ".." in candidate.parts:
         raise ValueError(f"{path}: {field} must be a safe relative path")
     return value or "."
+
+
+def _validate_git_branch(path: Path, value: str, *, field: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{path}: {field} cannot be empty")
+    try:
+        proc = subprocess.run(
+            ["git", "check-ref-format", "--branch", value],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"{path}: unable to validate {field}: {exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(f"{path}: unsafe {field} {value!r}")
+    return value
 
 
 def _validate_step_graph(path: Path, steps: tuple[StepSpec, ...]) -> None:
@@ -400,8 +421,14 @@ def parse_task(path: str | Path) -> TaskSpec:
     priority = int(meta.get("priority", 50))
     timeout = meta.get("timeout_minutes")
     timeout = int(timeout) if timeout is not None else None
-    base_branch = str(meta["base_branch"]) if "base_branch" in meta else None
-    result_branch = str(meta.get("result_branch", f"agent/{task_id}"))
+    base_branch = str(meta["base_branch"]).strip() if "base_branch" in meta else None
+    if base_branch is not None:
+        base_branch = _validate_git_branch(path, base_branch, field="base_branch")
+    result_branch = _validate_git_branch(
+        path,
+        str(meta.get("result_branch", f"agent/{task_id}")),
+        field="result_branch",
+    )
     allowed_paths = tuple(str(x) for x in meta.get("allowed_paths", ["**"]))
     test_commands = tuple(str(x) for x in meta.get("test_commands", []))
     evaluators = _parse_evaluators(path, meta.get("evaluators"))
@@ -412,8 +439,6 @@ def parse_task(path: str | Path) -> TaskSpec:
         raise ValueError(f"{path}: allowed_paths cannot be empty")
     if timeout is not None and timeout <= 0:
         raise ValueError(f"{path}: timeout_minutes must be > 0")
-    if result_branch.startswith("-") or ".." in result_branch or result_branch.endswith("/"):
-        raise ValueError(f"{path}: unsafe result_branch {result_branch!r}")
 
     digest = sha256(text.encode("utf-8")).hexdigest()
     return TaskSpec(
