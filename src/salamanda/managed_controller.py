@@ -6,6 +6,7 @@ import time
 
 from .controller import Controller, RepoRuntime
 from .managed_state import ManagedStateDB
+from .policy_guard import validate_managed_task_safety
 from .repository_manager_v061 import RepositoryRegistry, SafeGitRepo
 from .task import parse_task
 
@@ -129,6 +130,8 @@ class ManagedController(Controller):
                     if not task.is_pending:
                         continue
                     self.registry.validate_task_policy(rr.cfg.id, rr.git.root, path, task)
+                    if self.registry.policy_required(rr.cfg.id):
+                        validate_managed_task_safety(path, task)
                     row = self.state.upsert_discovered(
                         rr.cfg.id,
                         task.id,
