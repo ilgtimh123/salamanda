@@ -89,6 +89,26 @@ class RepositoryRegistryHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "origin does not match"):
                 safe.ensure_clone()
 
+    def test_registered_id_cannot_be_rebound_before_clone_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = RepositoryRegistry(Path(tmp))
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/old.git",
+                branch="main",
+            )
+            self.assertFalse((Path(tmp) / "repos" / "demo").exists())
+            with self.assertRaisesRegex(ValueError, "already registered"):
+                registry.upsert(
+                    repo_id="demo",
+                    url="https://github.com/another-owner/new.git",
+                    branch="main",
+                )
+            self.assertEqual(
+                registry.get("demo").url,
+                "https://github.com/example/old.git",
+            )
+
     def test_root_policy_block_preserves_user_content_and_is_idempotent(self):
         original = "# Project rules\n\nKeep this user-owned rule.\n"
         merged = RepositoryRegistry._merge_root_policy(original)
