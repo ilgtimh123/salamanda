@@ -6,7 +6,7 @@ from typing import Any
 import os
 import re
 
-from .config import Config
+from .config import Config, RuntimeProfile
 from .executor import build_environment
 from .task import TaskSpec, parse_task
 
@@ -216,7 +216,13 @@ def _profile_environment(cfg: Config, name: str) -> tuple[dict[str, str] | None,
     try:
         profile = cfg.profile(name)
     except KeyError:
-        return None, f"runtime profile {name!r} is not configured"
+        # `default` is an intrinsic empty profile: load_config() materializes it,
+        # but programmatic Config construction is also supported and may leave
+        # profiles empty. Preserve the same runtime semantics in both cases.
+        if name == "default":
+            profile = RuntimeProfile(name="default")
+        else:
+            return None, f"runtime profile {name!r} is not configured"
     try:
         env = build_environment(profile, {})
     except Exception as exc:
@@ -245,7 +251,6 @@ def audit_task_environment(cfg: Config, repo_root: Path, task: TaskSpec) -> dict
             )
             continue
         assert env is not None
-        cwd = (repo_root / step.cwd).resolve()
         entry_files = _task_entry_files(
             repo_root,
             TaskSpec(
@@ -265,7 +270,6 @@ def audit_task_environment(cfg: Config, repo_root: Path, task: TaskSpec) -> dict
                 spec_hash=task.spec_hash,
             ),
         )
-        del cwd
         for path in entry_files:
             for ref in refs_by_file.get(path, _scan_source_file(repo_root, path)):
                 if env.get(ref.name, "").strip():
