@@ -142,14 +142,6 @@ def _repo_busy_in_state(state: StateDB, repo_id: str) -> bool:
     )
 
 
-def _repo_busy(cfg: Config, repo_id: str) -> bool:
-    state = StateDB(cfg.controller.workspace_root / "state.sqlite3")
-    try:
-        return _repo_busy_in_state(state, repo_id)
-    finally:
-        state.close()
-
-
 def _cancel_queued_repo_in_state(state: StateDB, repo_id: str) -> int:
     cancelled = 0
     for row in state.snapshot().get("tasks", []):
@@ -226,7 +218,7 @@ def create_app(cfg: Config):
             assert_mount()
             state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
             previous_suspension = state.is_repo_suspended(repo_id)
-            committed = False
+            fail_closed = False
             state.set_repo_suspended(repo_id, True)
             try:
                 if _repo_busy_in_state(state, repo_id):
@@ -251,8 +243,13 @@ def create_app(cfg: Config):
                 )
                 policy_result = None
                 if install_policy:
+                    # A remote policy operation can have side effects even if a
+                    # later network/local step raises. From this point onward,
+                    # failure must leave the repo suspended until a clean retry.
+                    fail_closed = True
                     policy_result = registry.install_policy_to_remote(candidate)
                 assert_mount()
+                fail_closed = True
                 repo = registry.upsert(
                     repo_id=candidate.id,
                     url=candidate.url,
@@ -263,7 +260,7 @@ def create_app(cfg: Config):
                     enforce_policy=candidate.enforce_policy,
                     install_policy=candidate.install_policy,
                 )
-                committed = True
+                assert_mount()
                 registry.request_scan(repo.id)
                 assert_mount()
                 state.set_repo_suspended(repo_id, False)
@@ -273,10 +270,7 @@ def create_app(cfg: Config):
                     "policy": policy_result,
                 }
             except Exception:
-                # Before the registry commit we can safely restore the prior
-                # suspension state. After commit, fail closed: keep the repo
-                # suspended until a subsequent successful Activate/Enable.
-                if not committed:
+                if not fail_closed:
                     assert_mount()
                     state.set_repo_suspended(repo_id, previous_suspension)
                 raise
@@ -346,20 +340,24 @@ def create_app(cfg: Config):
             try:
                 repo = registry.set_enabled(repo_id, True)
                 committed = True
+                assert_mount()
                 registry.request_scan(repo_id)
                 assert_mount()
                 state.set_repo_suspended(repo_id, False)
                 return {"ok": True, "repository": repo.__dict__}
             except KeyError as exc:
                 if not committed:
+                    assert_mount()
                     state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=404, detail="repository not found") from exc
             except ValueError as exc:
                 if not committed:
+                    assert_mount()
                     state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except Exception:
                 if not committed:
+                    assert_mount()
                     state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             finally:
@@ -379,12 +377,15 @@ def create_app(cfg: Config):
                 repo = registry.set_enabled(repo_id, False)
                 return {"ok": True, "repository": repo.__dict__}
             except KeyError as exc:
+                assert_mount()
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=404, detail="repository not found") from exc
             except HTTPException:
+                assert_mount()
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             except Exception:
+                assert_mount()
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             finally:
@@ -419,15 +420,18 @@ def create_app(cfg: Config):
             assert_mount()
             state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
             previous_suspension = state.is_repo_suspended(repo_id)
+            remote_operation_started = False
             state.set_repo_suspended(repo_id, True)
             try:
-                # Suspension is persisted before the busy check, closing the
-                # claim_task TOCTOU window while the remote policy push runs.
                 if _repo_busy_in_state(state, repo_id):
                     raise HTTPException(
                         status_code=409,
                         detail="wait for running/publish_pending work to finish before updating policy",
                     )
+                # Once the remote operation starts we cannot prove an exception
+                # happened before a push side effect. Fail closed until a clean
+                # retry completes the rescan and unsuspends the repository.
+                remote_operation_started = True
                 result = registry.install_policy_to_remote(repo)
                 assert_mount()
                 if repo.enabled:
@@ -436,11 +440,13 @@ def create_app(cfg: Config):
                 state.set_repo_suspended(repo_id, previous_suspension)
                 return {"ok": True, "policy": result}
             except HTTPException:
+                assert_mount()
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             except Exception as exc:
-                assert_mount()
-                state.set_repo_suspended(repo_id, previous_suspension)
+                if not remote_operation_started:
+                    assert_mount()
+                    state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             finally:
                 state.close()
@@ -465,12 +471,15 @@ def create_app(cfg: Config):
                     "message": "Repository removed from Salamanda management. Local clone and task history were retained.",
                 }
             except KeyError as exc:
+                assert_mount()
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=404, detail="repository not found") from exc
             except HTTPException:
+                assert_mount()
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             except Exception:
+                assert_mount()
                 state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             finally:
