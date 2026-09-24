@@ -207,6 +207,12 @@ def create_app(cfg: Config):
                 detail="repository mutation rejected: use the same dashboard origin or X-Salamanda-Control: 1",
             )
 
+    def assert_mount() -> None:
+        _assert_workspace_mount(
+            app.state.workspace_mountpoint,
+            app.state.workspace_mount_device,
+        )
+
     def activate_blocking(payload: dict[str, Any]) -> dict[str, Any]:
         with mutation_lock:
             remote = registry.validate_remote(str(payload.get("url", "")), payload.get("branch"))
@@ -217,8 +223,10 @@ def create_app(cfg: Config):
             poll_raw = payload.get("poll_seconds")
             poll_seconds = int(poll_raw) if poll_raw not in {None, ""} else None
 
+            assert_mount()
             state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
             previous_suspension = state.is_repo_suspended(repo_id)
+            committed = False
             state.set_repo_suspended(repo_id, True)
             try:
                 if _repo_busy_in_state(state, repo_id):
@@ -244,10 +252,7 @@ def create_app(cfg: Config):
                 policy_result = None
                 if install_policy:
                     policy_result = registry.install_policy_to_remote(candidate)
-                _assert_workspace_mount(
-                    app.state.workspace_mountpoint,
-                    app.state.workspace_mount_device,
-                )
+                assert_mount()
                 repo = registry.upsert(
                     repo_id=candidate.id,
                     url=candidate.url,
@@ -258,19 +263,22 @@ def create_app(cfg: Config):
                     enforce_policy=candidate.enforce_policy,
                     install_policy=candidate.install_policy,
                 )
-                state.set_repo_suspended(repo_id, False)
+                committed = True
                 registry.request_scan(repo.id)
+                assert_mount()
+                state.set_repo_suspended(repo_id, False)
                 return {
                     "ok": True,
                     "repository": repo.__dict__,
                     "policy": policy_result,
                 }
             except Exception:
-                _assert_workspace_mount(
-                    app.state.workspace_mountpoint,
-                    app.state.workspace_mount_device,
-                )
-                state.set_repo_suspended(repo_id, previous_suspension)
+                # Before the registry commit we can safely restore the prior
+                # suspension state. After commit, fail closed: keep the repo
+                # suspended until a subsequent successful Activate/Enable.
+                if not committed:
+                    assert_mount()
+                    state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             finally:
                 state.close()
@@ -330,24 +338,38 @@ def create_app(cfg: Config):
     def enable_repository(repo_id: str, request: Request):
         require_control(request)
         with mutation_lock:
+            assert_mount()
+            state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+            previous_suspension = state.is_repo_suspended(repo_id)
+            committed = False
+            state.set_repo_suspended(repo_id, True)
             try:
                 repo = registry.set_enabled(repo_id, True)
-                state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
-                try:
-                    state.set_repo_suspended(repo_id, False)
-                finally:
-                    state.close()
+                committed = True
                 registry.request_scan(repo_id)
+                assert_mount()
+                state.set_repo_suspended(repo_id, False)
                 return {"ok": True, "repository": repo.__dict__}
             except KeyError as exc:
+                if not committed:
+                    state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=404, detail="repository not found") from exc
             except ValueError as exc:
+                if not committed:
+                    state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except Exception:
+                if not committed:
+                    state.set_repo_suspended(repo_id, previous_suspension)
+                raise
+            finally:
+                state.close()
 
     @app.post("/api/repositories/{repo_id}/disable")
     def disable_repository(repo_id: str, request: Request):
         require_control(request)
         with mutation_lock:
+            assert_mount()
             state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
             previous_suspension = state.is_repo_suspended(repo_id)
             state.set_repo_suspended(repo_id, True)
@@ -373,6 +395,7 @@ def create_app(cfg: Config):
         require_control(request)
         with mutation_lock:
             try:
+                assert_mount()
                 repo = registry.request_scan(repo_id)
                 return {"ok": True, "scan_requested_at": repo.scan_requested_at}
             except KeyError as exc:
@@ -392,26 +415,41 @@ def create_app(cfg: Config):
                     status_code=409,
                     detail="this repository is not policy-managed; activate it with Install/Update GPT policy enabled first",
                 )
-            if _repo_busy(cfg, repo_id):
-                raise HTTPException(status_code=409, detail="wait for running/publish_pending work to finish before updating policy")
+
+            assert_mount()
+            state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
+            previous_suspension = state.is_repo_suspended(repo_id)
+            state.set_repo_suspended(repo_id, True)
             try:
+                # Suspension is persisted before the busy check, closing the
+                # claim_task TOCTOU window while the remote policy push runs.
+                if _repo_busy_in_state(state, repo_id):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="wait for running/publish_pending work to finish before updating policy",
+                    )
                 result = registry.install_policy_to_remote(repo)
-                _assert_workspace_mount(
-                    app.state.workspace_mountpoint,
-                    app.state.workspace_mount_device,
-                )
+                assert_mount()
                 if repo.enabled:
                     registry.request_scan(repo_id)
+                assert_mount()
+                state.set_repo_suspended(repo_id, previous_suspension)
                 return {"ok": True, "policy": result}
             except HTTPException:
+                state.set_repo_suspended(repo_id, previous_suspension)
                 raise
             except Exception as exc:
+                assert_mount()
+                state.set_repo_suspended(repo_id, previous_suspension)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                state.close()
 
     @app.post("/api/repositories/{repo_id}/remove")
     def remove_repository(repo_id: str, request: Request):
         require_control(request)
         with mutation_lock:
+            assert_mount()
             state = ManagedStateDB(cfg.controller.workspace_root / "state.sqlite3")
             previous_suspension = state.is_repo_suspended(repo_id)
             state.set_repo_suspended(repo_id, True)
