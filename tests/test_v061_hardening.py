@@ -202,6 +202,47 @@ class ControllerHardeningTests(unittest.TestCase):
             finally:
                 controller.close()
 
+    def test_branch_change_invalidates_queued_snapshot_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(
+                root,
+                (
+                    RepoConfig(
+                        id="demo",
+                        url="https://github.com/example/demo.git",
+                        branch="main",
+                    ),
+                ),
+            )
+            controller = ManagedController(cfg)
+            try:
+                controller.state.upsert_discovered(
+                    "demo", "TASK-STALE", "hash", "agent/TASK-STALE"
+                )
+                controller._task_specs[("demo", "TASK-STALE")] = object()
+
+                controller.registry.upsert(
+                    repo_id="demo",
+                    url="https://github.com/example/demo.git",
+                    branch="feature/safe-switch",
+                )
+                controller._sync_managed_repositories()
+
+                self.assertEqual(
+                    controller.repos["demo"].cfg.branch,
+                    "feature/safe-switch",
+                )
+                self.assertNotIn(("demo", "TASK-STALE"), controller._task_specs)
+                self.assertEqual(
+                    controller.state.get_task("demo", "TASK-STALE").status,
+                    "needs_gpt",
+                )
+                controller._dispatch()
+                self.assertEqual(controller.active, {})
+            finally:
+                controller.close()
+
 
 class RepositoryWebHardeningTests(unittest.TestCase):
     def _cfg(self, root: Path) -> Config:
