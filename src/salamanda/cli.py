@@ -10,6 +10,9 @@ from .managed_controller import ManagedController
 from .state import StateDB
 
 
+DEFAULT_WEB_PORT = 8770
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="salamanda")
     p.add_argument("--config", default=str(default_config_path()), help="Path to config.toml")
@@ -21,7 +24,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="Print state database as JSON")
     web = sub.add_parser("web", help="Run the local Salamanda dashboard")
     web.add_argument("--host", default=os.environ.get("SALAMANDA_WEB_HOST", "127.0.0.1"))
-    web.add_argument("--port", type=int, default=int(os.environ.get("SALAMANDA_WEB_PORT", "8765")))
+    web.add_argument("--port", type=int, default=int(os.environ.get("SALAMANDA_WEB_PORT", str(DEFAULT_WEB_PORT))))
     return p
 
 
