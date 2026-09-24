@@ -100,12 +100,14 @@ def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]
         state.close()
 
     tasks = snapshot.get("tasks", [])
+    controls = snapshot.get("controls", {})
     repo_state = {row["repo_id"]: row for row in snapshot.get("repos", [])}
     rows: list[dict[str, Any]] = []
     managed_ids = set(registry._load_managed())
     for repo_id, repo in sorted(registry.effective().items()):
         repo_tasks = [row for row in tasks if row["repo_id"] == repo_id]
         status = repo_state.get(repo_id, {})
+        suspended = str(controls.get(f"repo_suspended:{repo_id}", "0")) == "1"
         root = cfg.controller.workspace_root / "repos" / repo_id
         policy = registry.policy_status(root) if repo.enforce_policy and root.is_dir() else {
             "status": "not-enforced" if not repo.enforce_policy else "pending",
@@ -118,6 +120,7 @@ def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]
                 "url": repo.url,
                 "branch": repo.branch,
                 "enabled": repo.enabled,
+                "suspended": suspended,
                 "poll_seconds": repo.poll_seconds,
                 "task_glob": repo.task_glob,
                 "enforce_policy": repo.enforce_policy,
