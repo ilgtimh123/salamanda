@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+import os
+import tempfile
+import unittest
+
+from fastapi.testclient import TestClient
+
+from salamanda.config import AgentConfig, Config, ControllerConfig, ExecutionConfig, RepoConfig
+from salamanda.managed_controller import ManagedController
+from salamanda.managed_state import ManagedStateDB
+from salamanda.repository_manager_v061 import RepositoryRegistry, SafeGitRepo
+from salamanda.task import parse_task
+from salamanda.webapp_v06 import create_app
+
+
+def make_cfg(root: Path) -> Config:
+    return Config(
+        controller=ControllerConfig(workspace_root=root),
+        agent=AgentConfig(command=("python3", "-m", "salamanda.stub_agent")),
+        execution=ExecutionConfig(),
+        repos=(
+            RepoConfig(
+                id="demo",
+                url="https://github.com/example/demo.git",
+                branch="main",
+            ),
+        ),
+    )
+
+
+class RegistryIdentityAuditTests(unittest.TestCase):
+    def test_removed_repo_keeps_identity_tombstone_without_clone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry = RepositoryRegistry(root)
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/old.git",
+                branch="main",
+            )
+            self.assertFalse((root / "repos" / "demo").exists())
+
+            registry.remove("demo")
+            self.assertNotIn("demo", registry.effective())
+
+            with self.assertRaisesRegex(ValueError, "already registered"):
+                registry.upsert(
+                    repo_id="demo",
+                    url="https://github.com/example/new.git",
+                    branch="main",
+                )
+
+            restored = registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/old.git",
+                branch="main",
+            )
+            self.assertEqual(restored.url, "https://github.com/example/old.git")
+            self.assertIn("demo", registry.effective())
+
+    def test_clone_root_symlink_is_rejected_before_git_operations(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp)
+            clone_root = root / "repos" / "demo"
+            clone_root.parent.mkdir(parents=True)
+            clone_root.symlink_to(Path(outside), target_is_directory=True)
+
+            registry = RepositoryRegistry(root)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                registry.upsert(
+                    repo_id="demo",
+                    url="https://github.com/example/demo.git",
+                    branch="main",
+                )
+
+            safe = SafeGitRepo(
+                clone_root,
+                "https://github.com/example/demo.git",
+                "main",
+            )
+            with self.assertRaisesRegex(Exception, "symlink"):
+                safe.ensure_clone()
+
+
+class TaskBranchAuditTests(unittest.TestCase):
+    def _write_task(self, root: Path, extra: str) -> Path:
+        path = root / "TASK.md"
+        path.write_text(
+            "+++\n"
+            'id = "TASK-001"\n'
+            + extra
+            + "+++\n"
+            + "Audit branch validation.\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_invalid_result_branch_is_rejected_before_git_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_task(Path(tmp), 'result_branch = "bad~branch"\n')
+            with self.assertRaisesRegex(ValueError, "result_branch"):
+                parse_task(path)
+
+    def test_invalid_base_branch_is_rejected_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_task(Path(tmp), 'base_branch = "bad^branch"\n')
+            with self.assertRaisesRegex(ValueError, "base_branch"):
+                parse_task(path)
+
+
+class MountGuardAuditTests(unittest.TestCase):
+    def test_dispatch_fails_closed_when_mount_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            controller = ManagedController(make_cfg(root))
+            try:
+                fake_mount = root / "not-a-real-mount"
+                fake_mount.mkdir()
+                controller._workspace_mountpoint = fake_mount
+                with self.assertRaisesRegex(RuntimeError, "workspace mount disappeared"):
+                    controller._dispatch()
+            finally:
+                controller.close()
+
+    def test_reap_fails_closed_when_mount_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            controller = ManagedController(make_cfg(root))
+            try:
+                fake_mount = root / "not-a-real-mount"
+                fake_mount.mkdir()
+                controller._workspace_mountpoint = fake_mount
+                with self.assertRaisesRegex(RuntimeError, "workspace mount disappeared"):
+                    controller._reap()
+            finally:
+                controller.close()
+
+
+class DashboardMutationAuditTests(unittest.TestCase):
+    def _managed_registry(self, root: Path) -> RepositoryRegistry:
+        registry = RepositoryRegistry(root, make_cfg(root).repos)
+        registry.upsert(
+            repo_id="demo",
+            url="https://github.com/example/demo.git",
+            branch="main",
+            enabled=True,
+            enforce_policy=True,
+            install_policy=True,
+        )
+        return registry
+
+    def test_policy_update_suspends_before_remote_push(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ,
+            {"SALAMANDA_WEB_ALLOWED_HOSTS": "testserver,localhost,127.0.0.1"},
+        ):
+            root = Path(tmp)
+            self._managed_registry(root)
+            state = ManagedStateDB(root / "state.sqlite3")
+            try:
+                state.upsert_discovered("demo", "TASK-1", "hash", "agent/TASK-1")
+            finally:
+                state.close()
+
+            observed_claims: list[int | None] = []
+
+            def fake_install(_self, _repo):
+                probe = ManagedStateDB(root / "state.sqlite3")
+                try:
+                    observed_claims.append(probe.claim_task("demo", "TASK-1", 3))
+                finally:
+                    probe.close()
+                return {"changed": False, "commit": "abc", "sha256": "test"}
+
+            app = create_app(make_cfg(root))
+            with patch.object(RepositoryRegistry, "install_policy_to_remote", fake_install):
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/api/repositories/demo/policy/update",
+                        headers={"X-Salamanda-Control": "1"},
+                        json={},
+                    )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(observed_claims, [None])
+
+            state = ManagedStateDB(root / "state.sqlite3")
+            try:
+                self.assertFalse(state.is_repo_suspended("demo"))
+                self.assertEqual(state.get_task("demo", "TASK-1").status, "pending")
+            finally:
+                state.close()
+
+    def test_enable_failure_after_registry_commit_stays_suspended(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ,
+            {"SALAMANDA_WEB_ALLOWED_HOSTS": "testserver,localhost,127.0.0.1"},
+        ):
+            root = Path(tmp)
+            registry = self._managed_registry(root)
+            registry.set_enabled("demo", False)
+            state = ManagedStateDB(root / "state.sqlite3")
+            try:
+                state.set_repo_suspended("demo", True)
+            finally:
+                state.close()
+
+            app = create_app(make_cfg(root))
+            with patch.object(
+                RepositoryRegistry,
+                "request_scan",
+                side_effect=ValueError("synthetic scan failure"),
+            ):
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/api/repositories/demo/enable",
+                        headers={"X-Salamanda-Control": "1"},
+                        json={},
+                    )
+            self.assertEqual(response.status_code, 409, response.text)
+
+            state = ManagedStateDB(root / "state.sqlite3")
+            try:
+                self.assertTrue(state.is_repo_suspended("demo"))
+            finally:
+                state.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
