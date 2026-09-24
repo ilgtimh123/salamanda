@@ -5,6 +5,7 @@ import logging
 import time
 
 from .controller import Controller, RepoRuntime
+from .environment_audit import audit_task_environment
 from .managed_state import ManagedStateDB
 from .policy_guard import validate_managed_task_safety
 from .repository_manager_v061 import RepositoryRegistry, SafeGitRepo
@@ -131,7 +132,7 @@ class ManagedController(Controller):
         )
         invalidated = 0
         for row in self.state.snapshot().get("tasks", []):
-            if row.get("repo_id") != repo_id or row.get("status") not in {"pending", "retry"}:
+            if row.get("repo_id") != repo_id or row.get("status") not in {"pending", "retry", "waiting_input"}:
                 continue
             task_id = str(row["task_id"])
             self._task_specs.pop((repo_id, task_id), None)
@@ -211,6 +212,35 @@ class ManagedController(Controller):
         if not deferred:
             self._registry_revision = revision
 
+    @staticmethod
+    def _environment_reason(audit: dict) -> str:
+        lines = ["waiting for local environment input before dispatch"]
+        for item in audit.get("blockers", []):
+            message = str(item.get("message") or item.get("name") or "missing input")
+            lines.append(f"- {message}")
+        return "\n".join(lines)
+
+    def _reconcile_task_environment(self, rr: RepoRuntime, task) -> dict:
+        audit = audit_task_environment(self.base_cfg, rr.git.root, task)
+        if audit.get("blockers"):
+            reason = self._environment_reason(audit)
+            changed = self.state.mark_waiting_input(rr.cfg.id, task.id, reason)
+            if changed:
+                log.warning(
+                    "task waiting for environment input repo=%s task=%s blockers=%d",
+                    rr.cfg.id,
+                    task.id,
+                    int(audit.get("blocking_count", 0)),
+                )
+        else:
+            if self.state.mark_input_ready(rr.cfg.id, task.id):
+                log.info(
+                    "environment input ready; task returned to pending repo=%s task=%s",
+                    rr.cfg.id,
+                    task.id,
+                )
+        return audit
+
     def scan_repo(self, rr: RepoRuntime) -> None:
         self._assert_workspace_mount()
         try:
@@ -218,6 +248,8 @@ class ManagedController(Controller):
             files = sorted(rr.git.root.glob(rr.cfg.task_glob))
             accepted = 0
             rejected = 0
+            waiting_input = 0
+            warning_count = 0
             rejected_messages: list[str] = []
             for path in files:
                 self._assert_workspace_mount()
@@ -253,6 +285,9 @@ class ManagedController(Controller):
                             task.id,
                             tuple(step.id for step in task.steps),
                         )
+                    audit = self._reconcile_task_environment(rr, task)
+                    waiting_input += int(bool(audit.get("blockers")))
+                    warning_count += int(audit.get("warning_count", 0))
                     self._task_specs[(rr.cfg.id, task.id)] = task
                     accepted += 1
                 except Exception as exc:
@@ -271,7 +306,7 @@ class ManagedController(Controller):
                             current = self.state.get_task(*key)
                         except KeyError:
                             current = None
-                        if current is not None and current.status in {"pending", "retry"}:
+                        if current is not None and current.status in {"pending", "retry", "waiting_input"}:
                             self.state.mark_needs_gpt(
                                 rr.cfg.id,
                                 task.id,
@@ -285,12 +320,14 @@ class ManagedController(Controller):
             self._assert_workspace_mount()
             self.state.update_repo(rr.cfg.id, sha, repo_error)
             log.info(
-                "scan repo=%s sha=%s tasks=%d accepted=%d rejected=%d",
+                "scan repo=%s sha=%s tasks=%d accepted=%d rejected=%d waiting_input=%d env_warnings=%d",
                 rr.cfg.id,
                 sha[:12],
                 len(files),
                 accepted,
                 rejected,
+                waiting_input,
+                warning_count,
             )
         except Exception as exc:
             # If the filesystem disappeared during a scan, fail closed instead

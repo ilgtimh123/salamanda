@@ -13,6 +13,7 @@
   <section class="cards">
     <div class="card stat"><span>Running</span><strong data-count="running">{{ model.counts.running }}</strong></div>
     <div class="card stat"><span>Queued</span><strong data-count="queued">{{ model.counts.queued }}</strong></div>
+    <div class="card stat"><span>Waiting input</span><strong id="waiting-input-count">0</strong></div>
     <div class="card stat danger"><span>Stalled</span><strong data-count="stalled">{{ model.counts.stalled }}</strong></div>
     <div class="card stat danger"><span>Needs GPT</span><strong data-count="needs_gpt">{{ model.counts.needs_gpt }}</strong></div>
     <div class="card stat"><span>Publish pending</span><strong data-count="publish_pending">{{ model.counts.publish_pending }}</strong></div>
@@ -60,15 +61,24 @@
     const response = await fetch('/api/repositories');
     if (!response.ok) return;
     const data = await response.json();
+    const waiting = data.repositories.reduce((n, r) => n + (r.waiting_input || 0), 0);
+    const waitingNode = document.getElementById('waiting-input-count');
+    if (waitingNode) waitingNode.textContent = waiting;
     const root = document.getElementById('overview-repositories');
-    root.innerHTML = data.repositories.map(r => `
+    root.innerHTML = data.repositories.map(r => {
+      const env = r.environment || {warning_count:0, blocking_count:0};
+      const envText = env.warning_count
+        ? ` · environment ${env.warning_count} warning${env.warning_count === 1 ? '' : 's'}${env.blocking_count ? ` (${env.blocking_count} blocking)` : ''}`
+        : '';
+      return `
       <a class="repo-card" href="/tasks?repo=${encodeURIComponent(r.id)}">
         <strong>${r.id}</strong>
-        <span>${r.running} running · ${r.queued} queued</span>
+        <span>${r.running} running · ${r.queued} queued · ${r.waiting_input || 0} waiting input</span>
         <span class="${r.attention ? 'text-danger' : ''}">${r.attention} attention</span>
-        <small>${r.enabled ? 'active' : 'disabled'} · ${r.branch} · policy ${r.policy.status}</small>
+        <small>${r.enabled ? 'active' : 'disabled'} · ${r.branch} · policy ${r.policy.status}${envText}</small>
         <small>scan ${r.last_scan_human}</small>
-      </a>`).join('');
+      </a>`;
+    }).join('');
   } catch (_) {}
 })();
 </script>

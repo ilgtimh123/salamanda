@@ -12,7 +12,10 @@
     <div class="card stat"><span>Health</span><strong id="task-health">{{ task.health_status or '—' }}</strong></div>
     <div class="card stat"><span>Progress</span><strong id="task-progress">{% if task.percent is not none %}{{ '%.1f%%'|format(task.percent) }}{% else %}—{% endif %}</strong></div>
   </section>
-  {% if task.last_error %}<div class="banner danger"><strong>Last error</strong><pre>{{ task.last_error }}</pre></div>{% endif %}
+  {% if task.last_error %}
+    {% if task.status == 'waiting_input' %}<div class="banner warning"><strong>Waiting for local environment input</strong><pre>{{ task.last_error }}</pre></div>
+    {% else %}<div class="banner danger"><strong>Last error</strong><pre>{{ task.last_error }}</pre></div>{% endif %}
+  {% endif %}
   <section class="card"><div class="section-title"><h2>Steps</h2><span>{{ task.execution_mode or 'unknown' }}</span></div><div class="table-wrap"><table><thead><tr><th>Step</th><th>Status</th><th>Attempts</th><th>Health</th><th>Progress</th><th>Elapsed</th></tr></thead><tbody>
   {% for step in task.steps %}<tr><td><strong>{{ step.step_id }}</strong><small>{{ step.unit_name or '' }}</small></td><td><span class="badge {{ step.status }}">{{ step.status }}</span></td><td>{{ step.attempts }}</td><td><span class="badge {{ (step.health_status or 'none')|lower }}">{{ step.health_status or '—' }}</span>{% if step.health_reason %}<small>{{ step.health_reason }}</small>{% endif %}</td><td>{% if step.percent is not none %}<div class="progress"><i style="width:{{ step.percent }}%"></i></div><small>{{ '%.1f%%'|format(step.percent) }} · {{ step.progress }} / {{ step.total }}</small>{% else %}{{ step.progress_status or '—' }}{% endif %}</td><td>{{ step.elapsed_human }}</td></tr>{% endfor %}
   </tbody></table></div></section>

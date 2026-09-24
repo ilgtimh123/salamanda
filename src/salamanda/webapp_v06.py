@@ -8,6 +8,7 @@ import time
 
 from .config import Config
 from .dashboard import _age
+from .environment_audit import audit_repository_environment
 from .managed_state import ManagedStateDB
 from .repository_manager import ManagedRepo
 from .repository_manager_v061 import RepositoryRegistry
@@ -114,6 +115,26 @@ def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]
             "version": 1,
             "sha256": registry.policy_hash,
         }
+        try:
+            environment = audit_repository_environment(cfg, root, repo.task_glob)
+        except Exception as exc:
+            environment = {
+                "status": "warning",
+                "message": f"environment audit failed: {type(exc).__name__}: {exc}",
+                "warnings": [
+                    {
+                        "type": "audit_error",
+                        "name": "environment-audit",
+                        "required": False,
+                        "sources": [],
+                        "message": f"environment audit failed: {type(exc).__name__}: {exc}",
+                    }
+                ],
+                "warning_count": 1,
+                "blocking_count": 0,
+                "missing_profiles": [],
+                "missing_variables": [],
+            }
         rows.append(
             {
                 "id": repo.id,
@@ -128,11 +149,13 @@ def _repo_rows(cfg: Config, registry: RepositoryRegistry) -> list[dict[str, Any]
                 "source": "managed" if repo_id in managed_ids else "config",
                 "running": sum(row["status"] in {"running", "publish_pending"} for row in repo_tasks),
                 "queued": sum(row["status"] in {"pending", "retry"} for row in repo_tasks),
+                "waiting_input": sum(row["status"] == "waiting_input" for row in repo_tasks),
                 "attention": sum(row["status"] in {"needs_gpt", "failed", "spec_conflict"} for row in repo_tasks),
                 "last_scan_at": status.get("last_scan_at"),
                 "last_scan_human": _age(status.get("last_scan_at")),
                 "last_error": status.get("last_error"),
                 "policy": policy,
+                "environment": environment,
             }
         )
     return rows
