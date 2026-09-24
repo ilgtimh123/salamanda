@@ -1,8 +1,11 @@
 from pathlib import Path
+from unittest.mock import patch
+import os
 import tempfile
 import textwrap
 import unittest
 
+from salamanda.cli import _parser
 from salamanda.config import load_config
 
 
@@ -46,6 +49,11 @@ class ConfigTests(unittest.TestCase):
                 (root / "secrets/runtime.env").resolve(),
             )
             self.assertEqual(dict(profile.environment), {"MODE": "test"})
+
+    def test_dashboard_default_port_is_8770(self):
+        with patch.dict(os.environ, {}, clear=True):
+            args = _parser().parse_args(["web"])
+        self.assertEqual(args.port, 8770)
 
 
 if __name__ == "__main__":
