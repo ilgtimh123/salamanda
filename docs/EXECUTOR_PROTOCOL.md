@@ -20,7 +20,7 @@ An attempt-specific callback or result is valid only while that exact attempt re
 
 ### Current implementation
 
-W00 hardening now captures the step attempt when `HealthMonitor` is created and performs an attempt/status fence immediately before its state write and status publication. A delayed monitor from an older attempt therefore stops rather than overwriting a retry.
+W00 hardening now captures the step attempt when `HealthMonitor` is created and atomically fences the canonical SQLite health write against the current step status/attempt. A delayed monitor from an older attempt therefore cannot overwrite the canonical state of a retry. The monitor also rechecks the attempt immediately before its best-effort Git status publication, but remote status publication is **not yet generation/CAS fenced**; that remains a follow-up item. Salamanda deliberately does not hold the global state lock across network/Git I/O just to hide that gap, because doing so would create a multi-repository liveness failure.
 
 ## 2. Logical effect identity
 
