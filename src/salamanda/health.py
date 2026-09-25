@@ -326,8 +326,13 @@ class HealthMonitor:
         )
         if self.publish_callback is not None and (force_publish or status_changed or due):
             try:
-                self._current_row()
-                self.publish_callback(snapshot)
+                # Keep the attempt fence held across publication. This is
+                # intentionally conservative: a retry/success transition must
+                # not race past an already-started status publication and allow
+                # the older attempt to become the newest remote status.
+                with self.state._lock:
+                    self._current_row()
+                    self.publish_callback(snapshot)
                 self._last_publish_monotonic = now_mono
                 self._last_published_health = snapshot.health_status
                 (self.attempt_root / "status_publish_error.txt").unlink(missing_ok=True)
