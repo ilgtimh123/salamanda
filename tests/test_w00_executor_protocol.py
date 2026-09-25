@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-
-import pytest
+import tempfile
+import unittest
 
 from salamanda.health import HealthMonitor, StaleHealthMonitor
 from salamanda.protocol import (
@@ -30,12 +30,12 @@ def _health_spec() -> HealthSpec:
     )
 
 
-def _running_step(tmp_path: Path) -> tuple[StateDB, Path]:
-    state = StateDB(tmp_path / "state.sqlite3")
+def _running_step(root: Path) -> tuple[StateDB, Path]:
+    state = StateDB(root / "state.sqlite3")
     state.upsert_discovered("repo", "task", "task-hash", "result/task")
     state.sync_steps("repo", "task", ("step",))
     state.mark_step_running("repo", "task", "step", "unit-a1")
-    worktree = tmp_path / "worktree"
+    worktree = root / "worktree"
     worktree.mkdir()
     (worktree / "health.json").write_text(
         '{"progress": 1, "total": 10}\n',
@@ -44,136 +44,148 @@ def _running_step(tmp_path: Path) -> tuple[StateDB, Path]:
     return state, worktree
 
 
-def test_health_monitor_updates_only_its_captured_attempt(tmp_path: Path) -> None:
-    state, worktree = _running_step(tmp_path)
-    try:
-        monitor = HealthMonitor(
-            worktree=worktree,
-            spec=_health_spec(),
-            state=state,
+class W00AttemptFenceTests(unittest.TestCase):
+    def test_health_monitor_updates_only_its_captured_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state, worktree = _running_step(root)
+            try:
+                monitor = HealthMonitor(
+                    worktree=worktree,
+                    spec=_health_spec(),
+                    state=state,
+                    repo_id="repo",
+                    task_id="task",
+                    step_id="step",
+                    attempt_root=root / "attempt-1",
+                    started_at=state.get_step("repo", "task", "step").started_at or 0.0,
+                )
+                snapshot = monitor.poll_once()
+                self.assertEqual(snapshot.health_status, "HEALTHY")
+                self.assertEqual(
+                    state.get_step("repo", "task", "step").health_status,
+                    "HEALTHY",
+                )
+            finally:
+                state.close()
+
+    def test_stale_health_monitor_cannot_overwrite_retry_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state, worktree = _running_step(root)
+            try:
+                monitor = HealthMonitor(
+                    worktree=worktree,
+                    spec=_health_spec(),
+                    state=state,
+                    repo_id="repo",
+                    task_id="task",
+                    step_id="step",
+                    attempt_root=root / "attempt-1",
+                    started_at=state.get_step("repo", "task", "step").started_at or 0.0,
+                )
+                self.assertEqual(monitor.expected_attempt, 1)
+
+                state.mark_step_pending("repo", "task", "step", "retry")
+                state.mark_step_running("repo", "task", "step", "unit-a2")
+                self.assertEqual(state.get_step("repo", "task", "step").attempts, 2)
+
+                with self.assertRaises(StaleHealthMonitor):
+                    monitor.poll_once()
+
+                current = state.get_step("repo", "task", "step")
+                self.assertEqual(current.attempts, 2)
+                self.assertIsNone(current.health_status)
+                self.assertIsNone(current.progress_json)
+            finally:
+                state.close()
+
+
+class W00ProtocolPrimitiveTests(unittest.TestCase):
+    def test_effect_key_is_stable_for_logical_step(self) -> None:
+        first = logical_effect_key(
             repo_id="repo",
             task_id="task",
-            step_id="step",
-            attempt_root=tmp_path / "attempt-1",
-            started_at=state.get_step("repo", "task", "step").started_at or 0.0,
+            task_hash="abc",
+            step_id="upload",
         )
-        snapshot = monitor.poll_once()
-        assert snapshot.health_status == "HEALTHY"
-        assert state.get_step("repo", "task", "step").health_status == "HEALTHY"
-    finally:
-        state.close()
-
-
-def test_stale_health_monitor_cannot_overwrite_retry_attempt(tmp_path: Path) -> None:
-    state, worktree = _running_step(tmp_path)
-    try:
-        monitor = HealthMonitor(
-            worktree=worktree,
-            spec=_health_spec(),
-            state=state,
+        second = logical_effect_key(
             repo_id="repo",
             task_id="task",
-            step_id="step",
-            attempt_root=tmp_path / "attempt-1",
-            started_at=state.get_step("repo", "task", "step").started_at or 0.0,
+            task_hash="abc",
+            step_id="upload",
         )
-        assert monitor.expected_attempt == 1
+        self.assertEqual(first, second)
+        self.assertTrue(first.startswith("salamanda-effect-v1:"))
 
-        state.mark_step_pending("repo", "task", "step", "retry")
-        state.mark_step_running("repo", "task", "step", "unit-a2")
-        assert state.get_step("repo", "task", "step").attempts == 2
+        identity = execution_identity(
+            repo_id="repo",
+            task_id="task",
+            task_hash="abc",
+            source_sha="0" * 40,
+            task_attempt=2,
+            step_id="upload",
+            step_attempt=3,
+            backend="systemd-user",
+            unit_name="unit.service",
+        )
+        self.assertEqual(identity["effect_key"], first)
+        self.assertEqual(identity["step_attempt"], 3)
 
-        with pytest.raises(StaleHealthMonitor):
-            monitor.poll_once()
+    def test_environment_fingerprint_changes_when_runtime_inputs_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executable = root / "runner"
+            executable.write_bytes(b"version-one")
+            env_file = root / "runtime.env"
+            env_file.write_text("TOKEN=one\n", encoding="utf-8")
 
-        current = state.get_step("repo", "task", "step")
-        assert current.attempts == 2
-        assert current.health_status is None
-        assert current.progress_json is None
-    finally:
-        state.close()
+            first = environment_fingerprint(
+                executable=executable,
+                cwd=root,
+                argv=("runner", "--mode", "test"),
+                profile_name="default",
+                profile_environment={"MODE": "one"},
+                env_file=env_file,
+            )
+            same = environment_fingerprint(
+                executable=executable,
+                cwd=root,
+                argv=("runner", "--mode", "test"),
+                profile_name="default",
+                profile_environment={"MODE": "one"},
+                env_file=env_file,
+            )
+            self.assertEqual(first, same)
 
+            env_file.write_text("TOKEN=two\n", encoding="utf-8")
+            changed = environment_fingerprint(
+                executable=executable,
+                cwd=root,
+                argv=("runner", "--mode", "test"),
+                profile_name="default",
+                profile_environment={"MODE": "one"},
+                env_file=env_file,
+            )
+            self.assertNotEqual(changed, first)
 
-def test_effect_key_is_stable_for_logical_step() -> None:
-    first = logical_effect_key(
-        repo_id="repo",
-        task_id="task",
-        task_hash="abc",
-        step_id="upload",
-    )
-    second = logical_effect_key(
-        repo_id="repo",
-        task_id="task",
-        task_hash="abc",
-        step_id="upload",
-    )
-    assert first == second
-    assert first.startswith("salamanda-effect-v1:")
+    def test_artifact_manifest_is_content_addressed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "artifacts"
+            root.mkdir()
+            (root / "a.txt").write_text("alpha", encoding="utf-8")
+            (root / "b.bin").write_bytes(b"beta")
 
-    identity = execution_identity(
-        repo_id="repo",
-        task_id="task",
-        task_hash="abc",
-        source_sha="0" * 40,
-        task_attempt=2,
-        step_id="upload",
-        step_attempt=3,
-        backend="systemd-user",
-        unit_name="unit.service",
-    )
-    assert identity["effect_key"] == first
-    assert identity["step_attempt"] == 3
+            manifest = artifact_manifest(root)
+            self.assertEqual([row["path"] for row in manifest], ["a.txt", "b.bin"])
+            self.assertTrue(all(row["sha256"] for row in manifest))
+            self.assertEqual([row["size"] for row in manifest], [5, 4])
 
-
-def test_environment_fingerprint_changes_when_runtime_inputs_change(tmp_path: Path) -> None:
-    executable = tmp_path / "runner"
-    executable.write_bytes(b"version-one")
-    env_file = tmp_path / "runtime.env"
-    env_file.write_text("TOKEN=one\n", encoding="utf-8")
-
-    first = environment_fingerprint(
-        executable=executable,
-        cwd=tmp_path,
-        argv=("runner", "--mode", "test"),
-        profile_name="default",
-        profile_environment={"MODE": "one"},
-        env_file=env_file,
-    )
-    same = environment_fingerprint(
-        executable=executable,
-        cwd=tmp_path,
-        argv=("runner", "--mode", "test"),
-        profile_name="default",
-        profile_environment={"MODE": "one"},
-        env_file=env_file,
-    )
-    assert first == same
-
-    env_file.write_text("TOKEN=two\n", encoding="utf-8")
-    changed = environment_fingerprint(
-        executable=executable,
-        cwd=tmp_path,
-        argv=("runner", "--mode", "test"),
-        profile_name="default",
-        profile_environment={"MODE": "one"},
-        env_file=env_file,
-    )
-    assert changed != first
+    def test_retry_policy_requires_transient_class_and_idempotency(self) -> None:
+        self.assertTrue(auto_retry_allowed("TRANSIENT_INFRA", idempotent=True))
+        self.assertFalse(auto_retry_allowed("TRANSIENT_INFRA", idempotent=False))
+        self.assertFalse(auto_retry_allowed("TASK_FAILURE", idempotent=True))
 
 
-def test_artifact_manifest_is_content_addressed(tmp_path: Path) -> None:
-    root = tmp_path / "artifacts"
-    root.mkdir()
-    (root / "a.txt").write_text("alpha", encoding="utf-8")
-    (root / "b.bin").write_bytes(b"beta")
-
-    manifest = artifact_manifest(root)
-    assert [row["path"] for row in manifest] == ["a.txt", "b.bin"]
-    assert all(row["sha256"] for row in manifest)
-    assert [row["size"] for row in manifest] == [5, 4]
-
-
-def test_retry_policy_requires_both_transient_class_and_idempotency() -> None:
-    assert auto_retry_allowed("TRANSIENT_INFRA", idempotent=True)
-    assert not auto_retry_allowed("TRANSIENT_INFRA", idempotent=False)
-    assert not auto_retry_allowed("TASK_FAILURE", idempotent=True)
+if __name__ == "__main__":
+    unittest.main()
