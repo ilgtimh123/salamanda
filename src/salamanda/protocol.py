@@ -4,7 +4,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Iterable
 import json
-import os
 
 
 EXECUTOR_PROTOCOL_VERSION = 1
