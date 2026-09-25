@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 
 from salamanda.health import HealthMonitor, StaleHealthMonitor
@@ -98,6 +100,68 @@ class W00AttemptFenceTests(unittest.TestCase):
                 self.assertIsNone(current.health_status)
                 self.assertIsNone(current.progress_json)
             finally:
+                state.close()
+
+    def test_attempt_transition_waits_for_inflight_status_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state, worktree = _running_step(root)
+            entered = threading.Event()
+            release = threading.Event()
+            transitioned = threading.Event()
+            errors: list[BaseException] = []
+
+            def publish(_snapshot) -> None:
+                entered.set()
+                if not release.wait(timeout=3):
+                    raise TimeoutError("test publication release timed out")
+
+            try:
+                monitor = HealthMonitor(
+                    worktree=worktree,
+                    spec=_health_spec(),
+                    state=state,
+                    repo_id="repo",
+                    task_id="task",
+                    step_id="step",
+                    attempt_root=root / "attempt-1",
+                    started_at=state.get_step("repo", "task", "step").started_at or 0.0,
+                    publish_callback=publish,
+                )
+
+                def poll() -> None:
+                    try:
+                        monitor.poll_once()
+                    except BaseException as exc:  # surfaced in the main test thread
+                        errors.append(exc)
+
+                def transition() -> None:
+                    state.mark_step_pending("repo", "task", "step", "retry")
+                    state.mark_step_running("repo", "task", "step", "unit-a2")
+                    transitioned.set()
+
+                poll_thread = threading.Thread(target=poll)
+                poll_thread.start()
+                self.assertTrue(entered.wait(timeout=2))
+
+                transition_thread = threading.Thread(target=transition)
+                transition_thread.start()
+                time.sleep(0.05)
+                self.assertFalse(
+                    transitioned.is_set(),
+                    "attempt transition raced past in-flight status publication",
+                )
+
+                release.set()
+                poll_thread.join(timeout=2)
+                transition_thread.join(timeout=2)
+                self.assertFalse(poll_thread.is_alive())
+                self.assertFalse(transition_thread.is_alive())
+                self.assertFalse(errors)
+                self.assertTrue(transitioned.is_set())
+                self.assertEqual(state.get_step("repo", "task", "step").attempts, 2)
+            finally:
+                release.set()
                 state.close()
 
 
