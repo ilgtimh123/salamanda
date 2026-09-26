@@ -58,6 +58,24 @@ def run() -> dict:
         },
     )
 
+    oversized = "RAW POLICY\n" + ("critical authority detail\n" * 500)
+    oversized_pack = PolicyAwareContextPacker(
+        max_noncanonical_item_tokens=64,
+        raw_required_locators=raw_required,
+    ).pack(
+        "policy",
+        [ContextItem(locator, oversized, kind="project_policy")],
+        budget_tokens=128,
+    )
+    case(
+        "oversized_policy_omitted_not_truncated",
+        not oversized_pack.items and locator in oversized_pack.omitted_locators,
+        {
+            "item_count": len(oversized_pack.items),
+            "omitted": locator in oversized_pack.omitted_locators,
+        },
+    )
+
     compressor = PolicyAwareSafeOptionalCompressor(
         lambda _text: "lossy summary",
         raw_required_locators=raw_required,
