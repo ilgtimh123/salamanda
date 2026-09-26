@@ -5,6 +5,7 @@ const POLL_PREFIX = "poll:";
 const RETRY_DELAY_MS = 15_000;
 const POLL_DELAY_MS = 20_000;
 const POLL_RUNNING_MS = 30_000;
+const MAX_STATUS_POLLS = 120;
 const CHATGPT_URL = "https://chatgpt.com/";
 
 function nowIso() {
@@ -49,6 +50,7 @@ async function ensureState() {
     last_slot_key: oldById.get(base.worker_id)?.last_slot_key ?? null,
     last_dispatch_at: oldById.get(base.worker_id)?.last_dispatch_at ?? null,
     last_complete_at: oldById.get(base.worker_id)?.last_complete_at ?? null,
+    last_skipped_at: oldById.get(base.worker_id)?.last_skipped_at ?? null,
     last_error: oldById.get(base.worker_id)?.last_error ?? null,
     next_run_at: oldById.get(base.worker_id)?.next_run_at ?? null
   }));
@@ -82,7 +84,7 @@ function computeNextRunMs(worker, fromMs = Date.now()) {
   const { hour, minute } = parseAnchor(worker.anchor_time);
   const periodMs = Math.max(1, Number(worker.interval_minutes || 60)) * 60_000;
   const from = new Date(fromMs);
-  let anchor = new Date(
+  const anchor = new Date(
     from.getFullYear(),
     from.getMonth(),
     from.getDate(),
@@ -120,17 +122,43 @@ async function scheduleWorker(workerId, fromMs = Date.now()) {
   await saveState(state);
 }
 
+async function scheduleRetry(workerId, delayMs = RETRY_DELAY_MS) {
+  await chrome.alarms.create(`${RETRY_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+}
+
+async function schedulePoll(workerId, delayMs = POLL_DELAY_MS) {
+  await chrome.alarms.create(`${POLL_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+}
+
 async function reconcileSchedules() {
   const state = await ensureState();
   const alarms = await chrome.alarms.getAll();
   await Promise.all(
     alarms
-      .filter((alarm) => alarm.name.startsWith(DISPATCH_PREFIX))
+      .filter((alarm) =>
+        alarm.name.startsWith(DISPATCH_PREFIX) ||
+        alarm.name.startsWith(RETRY_PREFIX) ||
+        alarm.name.startsWith(POLL_PREFIX)
+      )
       .map((alarm) => chrome.alarms.clear(alarm.name))
   );
+
   for (const worker of state.workers) {
-    if (worker.enabled) await scheduleWorker(worker.worker_id);
+    if (!worker.enabled) {
+      worker.next_run_at = null;
+      continue;
+    }
+    const when = computeNextRunMs(worker);
+    await chrome.alarms.create(`${DISPATCH_PREFIX}${worker.worker_id}`, { when });
+    worker.next_run_at = new Date(when).toISOString();
+
+    if (worker.pending && ["PREPARED", "RETRY_WAIT", "WAKING"].includes(worker.runtime_state)) {
+      await scheduleRetry(worker.worker_id, RETRY_DELAY_MS);
+    } else if (worker.pending && ["SUBMITTED", "RUNNING"].includes(worker.runtime_state)) {
+      await schedulePoll(worker.worker_id, POLL_DELAY_MS);
+    }
   }
+  await saveState(state);
 }
 
 function buildBootPrompt(workerId, nonce) {
@@ -151,6 +179,10 @@ async function getTab(tabId) {
   }
 }
 
+function anotherWorkerUsingTab(state, workerId, tabId) {
+  return state.workers.find((worker) => worker.worker_id !== workerId && worker.tab_id === tabId) || null;
+}
+
 async function bindTab(worker, tab) {
   worker.tab_id = tab.id;
   worker.conversation_url = tab.url || CHATGPT_URL;
@@ -160,7 +192,7 @@ async function bindTab(worker, tab) {
   try {
     await chrome.tabs.update(tab.id, { autoDiscardable: false });
   } catch {
-    // Binding still succeeds even if the browser does not expose autoDiscardable.
+    // Binding still succeeds even if this browser does not expose autoDiscardable.
   }
 }
 
@@ -171,20 +203,50 @@ async function openReplacementTab(worker) {
   return tab;
 }
 
-async function sendToTab(tabId, message) {
+async function injectContentScript(tabId) {
   try {
-    return await chrome.tabs.sendMessage(tabId, message);
-  } catch (error) {
-    return { ok: false, reason: "content_script_unavailable", detail: String(error) };
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content_script.js"]
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 
-async function scheduleRetry(workerId, delayMs = RETRY_DELAY_MS) {
-  await chrome.alarms.create(`${RETRY_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+async function sendToTab(tabId, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch (firstError) {
+    const injected = await injectContentScript(tabId);
+    if (!injected) {
+      return { ok: false, reason: "content_script_unavailable", detail: String(firstError) };
+    }
+    try {
+      return await chrome.tabs.sendMessage(tabId, message);
+    } catch (secondError) {
+      return { ok: false, reason: "content_script_unavailable", detail: String(secondError) };
+    }
+  }
 }
 
-async function schedulePoll(workerId, delayMs = POLL_DELAY_MS) {
-  await chrome.alarms.create(`${POLL_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+function preparePending(worker, slotKey, scheduledTime, reusePending) {
+  if (reusePending && worker.pending?.slot_key === slotKey) return worker.pending;
+  const pending = {
+    slot_key: slotKey,
+    nonce: `${worker.worker_id}:${Math.floor(scheduledTime)}:${crypto.randomUUID()}`,
+    scheduled_time: scheduledTime,
+    prepared_at: nowIso(),
+    status: "PREPARED",
+    rollover_count: 0,
+    poll_count: 0
+  };
+  worker.pending = pending;
+  worker.retry_count = 0;
+  worker.runtime_state = "PREPARED";
+  worker.last_error = null;
+  return pending;
 }
 
 async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = true) {
@@ -192,15 +254,34 @@ async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = 
   const worker = workerById(state, workerId);
   if (!worker || !worker.enabled) return;
 
-  if (worker.last_slot_key === slotKey && ["SUBMITTED", "RUNNING", "IDLE"].includes(worker.runtime_state)) {
+  if (worker.last_slot_key === slotKey) return;
+
+  if (
+    ["SUBMITTED", "RUNNING"].includes(worker.runtime_state) &&
+    worker.pending?.status === "SUBMITTED"
+  ) {
+    worker.last_slot_key = slotKey;
+    worker.last_skipped_at = nowIso();
+    worker.last_error = "Scheduled wake skipped because this worker is already active.";
+    await saveState(state);
     return;
   }
+
+  const pending = preparePending(worker, slotKey, scheduledTime, reusePending);
+  await saveState(state);
 
   let tab = await getTab(worker.tab_id);
   if (!tab) {
     if (worker.ever_bound && worker.auto_rollover) {
+      if (pending.rollover_count >= 1) {
+        worker.runtime_state = "WAITING_USER";
+        pending.status = "FAILED";
+        worker.last_error = "Bound tab is still missing after automatic rollover.";
+        await saveState(state);
+        return;
+      }
+      pending.rollover_count += 1;
       tab = await openReplacementTab(worker);
-      worker.pending = worker.pending?.slot_key === slotKey ? worker.pending : null;
       await saveState(state);
       await scheduleRetry(workerId);
       return;
@@ -227,24 +308,6 @@ async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = 
     return;
   }
 
-  let pending = reusePending && worker.pending?.slot_key === slotKey ? worker.pending : null;
-  if (!pending) {
-    const nonce = `${workerId}:${Math.floor(scheduledTime)}:${crypto.randomUUID()}`;
-    pending = {
-      slot_key: slotKey,
-      nonce,
-      scheduled_time: scheduledTime,
-      prepared_at: nowIso(),
-      status: "PREPARED",
-      rollover_count: 0
-    };
-    worker.pending = pending;
-    worker.retry_count = 0;
-    worker.runtime_state = "PREPARED";
-    worker.last_error = null;
-    await saveState(state);
-  }
-
   const prompt = buildBootPrompt(workerId, pending.nonce);
   const result = await sendToTab(tab.id, {
     type: "SALAMANDA_DISPATCH_PROMPT",
@@ -259,7 +322,8 @@ async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = 
 
   if (result?.ok && (result.submitted || result.reason === "already_submitted")) {
     current.pending.status = "SUBMITTED";
-    current.pending.submitted_at = nowIso();
+    current.pending.submitted_at = current.pending.submitted_at || nowIso();
+    current.pending.poll_count = 0;
     current.last_slot_key = slotKey;
     current.last_dispatch_at = nowIso();
     current.runtime_state = result.generating ? "RUNNING" : "SUBMITTED";
@@ -274,7 +338,28 @@ async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = 
   const reason = result?.reason || "dispatch_failed";
   current.last_error = `${reason}${result?.detail ? `: ${result.detail}` : ""}`;
 
-  if (reason === "composer_missing" && current.auto_rollover && current.ever_bound && current.pending.rollover_count < 1) {
+  if (reason === "busy") {
+    current.pending.status = "SKIPPED_BUSY";
+    current.runtime_state = "EXTERNAL_BUSY";
+    current.last_slot_key = slotKey;
+    current.last_skipped_at = nowIso();
+    await saveState(refreshed);
+    return;
+  }
+
+  if (reason === "composer_not_empty") {
+    current.pending.status = "BLOCKED_USER_DRAFT";
+    current.runtime_state = "WAITING_USER";
+    await saveState(refreshed);
+    return;
+  }
+
+  if (
+    reason === "composer_missing" &&
+    current.auto_rollover &&
+    current.ever_bound &&
+    current.pending.rollover_count < 1
+  ) {
     current.pending.rollover_count += 1;
     await openReplacementTab(current);
     await saveState(refreshed);
@@ -284,9 +369,9 @@ async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = 
 
   current.retry_count = Number(current.retry_count || 0) + 1;
   if (current.retry_count <= Number(current.max_retries || 0)) {
-    current.runtime_state = reason === "busy" ? "BUSY" : "RETRY_WAIT";
+    current.runtime_state = "RETRY_WAIT";
     await saveState(refreshed);
-    await scheduleRetry(workerId, reason === "busy" ? POLL_RUNNING_MS : RETRY_DELAY_MS);
+    await scheduleRetry(workerId, RETRY_DELAY_MS);
   } else {
     current.runtime_state = "WAITING_USER";
     current.pending.status = "FAILED";
@@ -298,6 +383,7 @@ async function pollWorker(workerId) {
   const state = await ensureState();
   const worker = workerById(state, workerId);
   if (!worker || !worker.pending || !["SUBMITTED", "RUNNING"].includes(worker.runtime_state)) return;
+
   const tab = await getTab(worker.tab_id);
   if (!tab) {
     worker.runtime_state = "WAITING_USER";
@@ -318,14 +404,17 @@ async function pollWorker(workerId) {
   }
 
   worker.conversation_url = result.conversationUrl || worker.conversation_url;
+  worker.pending.poll_count = Number(worker.pending.poll_count || 0) + 1;
+
   if (result.generating) {
     worker.runtime_state = "RUNNING";
+    worker.last_error = null;
     await saveState(state);
     await schedulePoll(workerId, POLL_RUNNING_MS);
     return;
   }
 
-  if (result.nonceSeen) {
+  if (result.nonceSeen && result.responseAfterNonce) {
     worker.runtime_state = "IDLE";
     worker.last_complete_at = nowIso();
     worker.pending.status = "OBSERVED_COMPLETE";
@@ -334,8 +423,18 @@ async function pollWorker(workerId) {
     return;
   }
 
+  if (worker.pending.poll_count < MAX_STATUS_POLLS) {
+    worker.runtime_state = "SUBMITTED";
+    worker.last_error = result.nonceSeen
+      ? "Prompt is present; waiting for an assistant response after this dispatch."
+      : "Waiting for submitted dispatch nonce to become visible in the conversation.";
+    await saveState(state);
+    await schedulePoll(workerId, POLL_RUNNING_MS);
+    return;
+  }
+
   worker.runtime_state = "VERIFY";
-  worker.last_error = "Generation stopped but the dispatch nonce was not found in the current conversation.";
+  worker.last_error = "Dispatch status remained ambiguous until the bounded status-poll limit.";
   await saveState(state);
 }
 
@@ -402,6 +501,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, reason: "invalid_worker_or_tab" });
           return;
         }
+        const owner = anotherWorkerUsingTab(state, worker.worker_id, tab.id);
+        if (owner) {
+          sendResponse({ ok: false, reason: "tab_already_bound", owner: owner.worker_id });
+          return;
+        }
         await bindTab(worker, tab);
         await saveState(state);
         sendResponse({ ok: true, worker });
@@ -435,6 +539,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (message?.type === "SALAMANDA_RUN_NOW") {
+        const state = await ensureState();
+        const worker = workerById(state, message.workerId);
+        if (!worker) {
+          sendResponse({ ok: false, reason: "unknown_worker" });
+          return;
+        }
         const scheduledTime = Date.now();
         const slotKey = `${message.workerId}:manual:${scheduledTime}`;
         await dispatchAttempt(message.workerId, slotKey, scheduledTime, false);
