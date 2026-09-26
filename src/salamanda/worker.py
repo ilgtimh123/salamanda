@@ -3,12 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import os
 import subprocess
 
 from .agent import CommandAgent
 from .config import Config, RepoConfig
 from .evaluation import EvaluationReport, render_summary, run_evaluators
 from .gitops import GitRepo
+from .runtime_context import ContextSelection, select_runtime_context
 from .state import StateDB
 from .task import TaskSpec
 
@@ -23,6 +25,10 @@ class WorkResult:
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _env_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _safe_test_command(command: str, prefixes: tuple[str, ...]) -> bool:
@@ -56,8 +62,48 @@ def _run_tests(worktree: Path, task: TaskSpec, cfg: Config) -> tuple[bool, str]:
     return True, "\n\n".join(logs)
 
 
-def _build_prompt(repo: RepoConfig, task: TaskSpec, attempt: int, previous_error: str | None) -> str:
-    prev = previous_error or "None"
+def _previous_error_context(
+    repo: RepoConfig,
+    task: TaskSpec,
+    previous_error: str | None,
+    *,
+    enabled: bool,
+) -> ContextSelection | None:
+    if previous_error is None:
+        return None
+    return select_runtime_context(
+        previous_error,
+        f"runtime://state/{repo.id}/{task.id}/previous_error",
+        enabled=enabled,
+    )
+
+
+def _build_prompt(
+    repo: RepoConfig,
+    task: TaskSpec,
+    attempt: int,
+    previous_error: str | None,
+    *,
+    context_efficiency_enabled: bool = False,
+) -> str:
+    selection = _previous_error_context(
+        repo,
+        task,
+        previous_error,
+        enabled=context_efficiency_enabled,
+    )
+    if selection is None:
+        prev = "None"
+        provenance = ""
+    else:
+        prev = selection.text
+        provenance = (
+            "\n[retry-context provenance: "
+            f"reason={selection.reason}; raw_locator={selection.raw_locator}; "
+            f"raw_sha256={selection.raw_sha256}; "
+            f"raw_est_tokens={selection.raw_estimated_tokens}; "
+            f"selected_est_tokens={selection.selected_estimated_tokens}]"
+        )
     return f"""You are the implementation worker for repository {repo.id}.
 
 Task ID: {task.id}
@@ -75,7 +121,7 @@ HARD RULES:
 - Leave the working tree ready for deterministic validation. The controller owns tests, evaluators, commit and push.
 
 Previous attempt error (if any):
-{prev}
+{prev}{provenance}
 
 TASK:
 {task.body}
@@ -128,6 +174,7 @@ def execute_task(
             task,
             attempt,
             state.get_task(repo_cfg.id, task.id).last_error,
+            context_efficiency_enabled=_env_enabled("SALAMANDA_CONTEXT_EFFICIENCY"),
         )
         result = agent.run(
             worktree=worktree,
