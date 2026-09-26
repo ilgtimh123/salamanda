@@ -40,6 +40,7 @@ class BrowserWorkerControllerTests(unittest.TestCase):
         self.assertIn("alarms", self.manifest["permissions"])
         self.assertIn("storage", self.manifest["permissions"])
         self.assertIn("tabs", self.manifest["permissions"])
+        self.assertIn("scripting", self.manifest["permissions"])
         self.assertIn("https://chatgpt.com/*", self.manifest["host_permissions"])
         self.assertEqual("launcher.html", self.manifest["action"]["default_popup"])
 
@@ -77,7 +78,7 @@ class BrowserWorkerControllerTests(unittest.TestCase):
     def test_dispatch_is_idempotency_aware(self):
         self.assertIn("crypto.randomUUID()", self.service_worker)
         self.assertIn("Browser dispatch nonce:", self.service_worker)
-        self.assertIn('reason === "already_submitted"', self.service_worker)
+        self.assertIn('result.reason === "already_submitted"', self.service_worker)
         self.assertIn("nonceSeen(nonce)", self.content_script)
         self.assertIn("confirmSubmitted", self.content_script)
         self.assertIn("max_retries", (EXT / "workers.json").read_text(encoding="utf-8"))
@@ -96,10 +97,48 @@ class BrowserWorkerControllerTests(unittest.TestCase):
         self.assertIn("SALAMANDA_REPLACE_TAB", self.options_js)
         self.assertIn("SALAMANDA_RUN_NOW", self.options_js)
 
-    def test_rollover_is_bounded(self):
-        self.assertIn("pending.rollover_count < 1", self.service_worker)
+    def test_rollover_is_bounded_and_pending_survives_tab_recovery(self):
+        self.assertIn("pending.rollover_count >= 1", self.service_worker)
+        self.assertIn("current.pending.rollover_count < 1", self.service_worker)
         self.assertIn('runtime_state = "WAITING_USER"', self.service_worker)
-        self.assertIn('runtime_state = "TAB_MISSING"', self.service_worker)
+        self.assertIn('worker.ever_bound ? "TAB_MISSING" : "UNBOUND"', self.service_worker)
+
+        dispatch = self.service_worker.split("async function dispatchAttempt", 1)[1]
+        self.assertLess(
+            dispatch.index("const pending = preparePending"),
+            dispatch.index("let tab = await getTab"),
+            "pending slot must be durable before tab-loss/discard recovery schedules a retry",
+        )
+
+    def test_restart_reconciles_dispatch_retry_and_poll_alarms(self):
+        reconcile = self.service_worker.split("async function reconcileSchedules", 1)[1].split(
+            "function buildBootPrompt", 1
+        )[0]
+        self.assertIn("alarm.name.startsWith(DISPATCH_PREFIX)", reconcile)
+        self.assertIn("alarm.name.startsWith(RETRY_PREFIX)", reconcile)
+        self.assertIn("alarm.name.startsWith(POLL_PREFIX)", reconcile)
+        self.assertIn("scheduleRetry(worker.worker_id", reconcile)
+        self.assertIn("schedulePoll(worker.worker_id", reconcile)
+
+    def test_tab_ownership_is_exclusive(self):
+        self.assertIn("anotherWorkerUsingTab", self.service_worker)
+        self.assertIn('reason: "tab_already_bound"', self.service_worker)
+
+    def test_user_draft_is_never_overwritten(self):
+        self.assertIn("composerText(composer).trim()", self.content_script)
+        self.assertIn('reason: "composer_not_empty"', self.content_script)
+        self.assertIn("automation will not overwrite it", self.content_script)
+        self.assertIn('reason === "composer_not_empty"', self.service_worker)
+
+    def test_completion_requires_assistant_response_after_nonce(self):
+        self.assertIn("function responseAfterNonce", self.content_script)
+        self.assertIn("responseAfterNonce: responseAfterNonce(message.nonce)", self.content_script)
+        self.assertIn("result.nonceSeen && result.responseAfterNonce", self.service_worker)
+        self.assertIn("MAX_STATUS_POLLS", self.service_worker)
+
+    def test_content_script_can_be_reinjected_after_extension_reload(self):
+        self.assertIn("chrome.scripting.executeScript", self.service_worker)
+        self.assertIn('files: ["content_script.js"]', self.service_worker)
 
 
 if __name__ == "__main__":
