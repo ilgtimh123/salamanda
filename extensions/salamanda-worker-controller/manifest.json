@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Salamanda Worker Controller",
+  "version": "0.1.0",
+  "description": "Runs independent scheduled wake-ups for persistent ChatGPT worker tabs.",
+  "permissions": ["alarms", "storage", "tabs"],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*"
+  ],
+  "background": {
+    "service_worker": "service_worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+      "js": ["content_script.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Salamanda Workers",
+    "default_popup": "popup.html"
+  },
+  "options_page": "options.html"
+}
