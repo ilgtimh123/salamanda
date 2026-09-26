@@ -16,6 +16,7 @@ Full raw sources remain retrievable. Canonical Core/Dispatch/control-law records
 |---|---|---|
 | deterministic repository map | `RepoMapper` | Aider repo-map / Atlas pattern |
 | selective context retrieval | `ContextPacker` | FastContext-style main-agent offload |
+| project-policy raw authority | `PolicyAwareContextPacker` / `project_policy_locators` | catalog-driven authority binding |
 | tool-output compaction | `ToolOutputCompactor` | RTK / context-compress pattern |
 | trajectory compaction | `TrajectoryCondenser` | OpenHands condenser pattern |
 | temporal provenance memory | `TemporalMemory` | Graphiti / Mem0 pattern |
@@ -37,12 +38,15 @@ Locators matching Core/Dispatch/control-law sources are treated as canonical. Ex
 - `requests/`, `work_orders/`, `checkpoints/`
 - Core `protocols/` and `schemas/`
 
-For these sources:
+Project-local authoritative policy is also raw-required, but its identity is **not guessed from filenames**. The caller derives exact policy locators from the current `PROJECT_CATALOG.json` repository identity plus that project's current `policy_paths`, then supplies those locators to `PolicyAwareContextPacker` or `PolicyAwareSafeOptionalCompressor`. This keeps renamed/new policy files protected without adding project-specific filenames to the static Core/Dispatch marker list.
+
+For raw-authoritative sources:
 
 1. no lossy compressor is called;
 2. a context budget may omit an oversized record, but it must not present a truncated record as complete truth;
 3. the caller retrieves the exact raw source by locator when needed;
-4. acceptance/evidence decisions continue to use immutable/raw evidence, not a summary.
+4. acceptance/evidence decisions continue to use immutable/raw evidence, not a summary;
+5. an explicit `canonical=False` on a context item cannot downgrade a locator supplied by the current catalog as raw-required policy.
 
 ## Repository mapping
 
@@ -65,6 +69,20 @@ No LLM is required. This is intended to replace repeated exploratory reads of la
 - small canonical relevance bonus.
 
 Every packed item includes its source locator and SHA-256 of the original text. Non-canonical large material may be bounded by a head/tail excerpt with an explicit raw-retrieval marker. Canonical material is exact or omitted.
+
+For project policy, construct exact raw-required locators dynamically, for example:
+
+```python
+from salamanda.context_authority import PolicyAwareContextPacker, project_policy_locators
+
+raw_required = project_policy_locators(
+    "nguyen1234asdasd/aff",
+    ["GPT_MUST_READ_BEFORE_DOING.md"],
+)
+packer = PolicyAwareContextPacker(raw_required_locators=raw_required)
+```
+
+The policy path in this example comes from the current catalog/policy metadata; the context layer does not infer policy authority from the filename.
 
 ## Tool-output compaction
 
@@ -114,7 +132,7 @@ A Graphiti or Mem0 backend can later be attached for richer semantic retrieval, 
 1. canonical sources bypass the backend;
 2. backend failure/empty output returns the raw text.
 
-Use this only for long non-canonical reports/history/documentation. Do not use it for Core law, current Work Orders, leases, authority, acceptance criteria or security rules.
+For current project policy, use `PolicyAwareSafeOptionalCompressor` with exact catalog-derived raw-required locators. Use lossy compression only for long non-authoritative reports/history/documentation. Do not use it for Core law, current Work Orders, leases, authority, acceptance criteria, current project policy or security rules.
 
 ## Token telemetry
 
@@ -152,7 +170,7 @@ All context optimization is additive:
 - packer failure -> exact raw context fallback;
 - compressor failure -> raw text;
 - memory miss -> canonical retrieval;
-- oversized canonical record -> explicit raw retrieval, never fake completeness;
+- oversized canonical/policy record -> explicit raw retrieval, never fake completeness;
 - external backend unavailable -> native deterministic primitives;
 - uncertainty -> escalate context/model rather than silently lower acceptance standards.
 
@@ -161,5 +179,5 @@ All context optimization is additive:
 1. Implement and test primitives in `salamanda`.
 2. Measure context-size reduction on representative Factory tasks.
 3. Add Testbed negative regressions proving canonical/evidence semantics cannot change.
-4. Only then update Core bootstrap/control law through generation-coherent guarded promotion.
+4. Only then update Core bootstrap/control law through generation-coherent guarded promotion when law changes are actually required.
 5. Keep the old raw path as a rollback/fallback path until production evidence supports removal (if ever).
