@@ -70,8 +70,8 @@ class BrowserWorkerControllerTests(unittest.TestCase):
     def test_scheduler_uses_alarm_per_worker_not_background_tab_interval(self):
         self.assertIn('const DISPATCH_PREFIX = "dispatch:"', self.service_worker)
         self.assertIn("chrome.alarms.create(`${DISPATCH_PREFIX}${workerId}`", self.service_worker)
+        self.assertIn("chrome.alarms.create(`${DISPATCH_PREFIX}${worker.worker_id}`", self.service_worker)
         self.assertIn("computeNextRunMs", self.service_worker)
-        self.assertIn("scheduleWorker(worker.worker_id)", self.service_worker)
         self.assertNotIn("setInterval(", self.service_worker)
         self.assertNotIn("setInterval(", self.content_script)
 
