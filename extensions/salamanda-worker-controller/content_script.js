@@ -48,28 +48,43 @@ function isGenerating() {
   return Boolean(firstVisible(STOP_SELECTORS));
 }
 
-function recentUserMessageText() {
-  const selectors = [
-    "[data-message-author-role='user']",
-    "article",
-    "main [data-testid*='conversation-turn']"
-  ];
-  const seen = new Set();
-  const texts = [];
-  for (const selector of selectors) {
-    for (const node of document.querySelectorAll(selector)) {
-      if (seen.has(node)) continue;
-      seen.add(node);
-      const text = node.textContent?.trim();
-      if (text) texts.push(text);
-    }
+function composerText(composer) {
+  if (!composer) return "";
+  if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
+    return composer.value || "";
   }
-  return texts.slice(-12).join("\n");
+  return composer.innerText || composer.textContent || "";
+}
+
+function authoredTurns() {
+  return [...document.querySelectorAll("[data-message-author-role]")].map((node) => ({
+    role: node.getAttribute("data-message-author-role") || "",
+    text: node.textContent?.trim() || ""
+  }));
 }
 
 function nonceSeen(nonce) {
   if (!nonce) return false;
-  return recentUserMessageText().includes(nonce);
+  const turns = authoredTurns();
+  if (turns.length) {
+    return turns.some((turn) => turn.role === "user" && turn.text.includes(nonce));
+  }
+  const fallback = [...document.querySelectorAll("article, main [data-testid*='conversation-turn']")]
+    .slice(-12)
+    .map((node) => node.textContent?.trim() || "")
+    .join("\n");
+  return fallback.includes(nonce);
+}
+
+function responseAfterNonce(nonce) {
+  if (!nonce) return false;
+  const turns = authoredTurns();
+  let nonceIndex = -1;
+  for (let index = 0; index < turns.length; index += 1) {
+    if (turns[index].role === "user" && turns[index].text.includes(nonce)) nonceIndex = index;
+  }
+  if (nonceIndex < 0) return false;
+  return turns.slice(nonceIndex + 1).some((turn) => turn.role === "assistant" && turn.text.length > 0);
 }
 
 function clearComposer(composer) {
@@ -107,9 +122,7 @@ function insertPrompt(composer, text) {
   } catch {
     inserted = false;
   }
-  if (!inserted) {
-    composer.textContent = text;
-  }
+  if (!inserted) composer.textContent = text;
   composer.dispatchEvent(
     new InputEvent("input", {
       bubbles: true,
@@ -123,10 +136,8 @@ function insertPrompt(composer, text) {
 async function confirmSubmitted(nonce, composer) {
   for (let i = 0; i < 12; i += 1) {
     if (nonceSeen(nonce)) return true;
-    const current = composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement
-      ? composer.value
-      : composer.textContent;
-    if (!current?.trim() && (isGenerating() || i >= 2)) return true;
+    const current = composerText(composer);
+    if (!current.trim() && (isGenerating() || i >= 2)) return true;
     await sleep(250);
   }
   return nonceSeen(nonce);
@@ -150,6 +161,15 @@ async function submitPrompt(prompt, nonce) {
   const composer = findComposer();
   if (!composer) {
     return { ok: false, reason: "composer_missing", conversationUrl: location.href };
+  }
+
+  if (composerText(composer).trim()) {
+    return {
+      ok: false,
+      reason: "composer_not_empty",
+      detail: "A user draft is present; automation will not overwrite it.",
+      conversationUrl: location.href
+    };
   }
 
   insertPrompt(composer, prompt);
@@ -223,6 +243,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         generating: isGenerating(),
         composerPresent: Boolean(findComposer()),
         nonceSeen: nonceSeen(message.nonce),
+        responseAfterNonce: responseAfterNonce(message.nonce),
         conversationUrl: location.href,
         title: document.title
       });
