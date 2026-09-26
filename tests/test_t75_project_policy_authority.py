@@ -77,6 +77,19 @@ class T75ProjectPolicyAuthorityTests(unittest.TestCase):
         self.assertFalse(item.truncated)
         self.assertEqual(item.text, raw)
 
+    def test_oversized_catalog_policy_is_omitted_not_truncated(self) -> None:
+        raw = "RAW POLICY\n" + ("critical authority detail\n" * 500)
+        pack = PolicyAwareContextPacker(
+            max_noncanonical_item_tokens=64,
+            raw_required_locators=self.raw_required,
+        ).pack(
+            "policy",
+            [ContextItem(self.locator, raw, kind="project_policy")],
+            budget_tokens=128,
+        )
+        self.assertEqual(pack.items, ())
+        self.assertIn(self.locator, pack.omitted_locators)
+
     def test_explicit_false_cannot_downgrade_current_catalog_policy(self) -> None:
         raw = "CURRENT POLICY MUST REMAIN RAW"
         pack = PolicyAwareContextPacker(
