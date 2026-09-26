@@ -81,10 +81,12 @@ def build_compact_record(
 class VerifiedContextResolver:
     """Resolve compact context without allowing it to outrank current raw truth.
 
-    Canonical sources always use raw text. Non-canonical compact records are accepted
-    only when locator identity, current raw digest, compact digest and required
-    diagnostic markers all validate. Every mismatch returns the exact current raw
-    text, making stale/corrupt/lossy/missing compact context fail open to raw truth.
+    Canonical sources and sources explicitly declared authoritative by their caller
+    always use raw text. The explicit flag is required for dynamic authority such as
+    project-local policy paths loaded from FactoryOS PROJECT_CATALOG; those filenames
+    must not be hard-coded into this package. Non-authoritative compact records are
+    accepted only when locator identity, current raw digest, compact digest and
+    required diagnostic markers all validate.
     """
 
     @staticmethod
@@ -104,7 +106,11 @@ class VerifiedContextResolver:
         raw_text: str,
         raw_locator: str,
         record: CompactContextRecord | None,
+        *,
+        authoritative: bool = False,
     ) -> ContextSelection:
+        if authoritative:
+            return self._selection(raw_text, raw_locator, raw_text, False, "AUTHORITATIVE_RAW")
         if is_canonical_locator(raw_locator):
             return self._selection(raw_text, raw_locator, raw_text, False, "CANONICAL_RAW")
         if record is None:
@@ -128,10 +134,13 @@ def select_runtime_context(
     *,
     enabled: bool,
     cached_record: CompactContextRecord | None = None,
+    authoritative: bool = False,
 ) -> ContextSelection:
     resolver = VerifiedContextResolver()
     if not enabled:
         return resolver._selection(raw_text, raw_locator, raw_text, False, "DISABLED_RAW")
+    if authoritative:
+        return resolver.resolve(raw_text, raw_locator, cached_record, authoritative=True)
     if is_canonical_locator(raw_locator):
         return resolver.resolve(raw_text, raw_locator, cached_record)
     record = cached_record if cached_record is not None else build_compact_record(raw_text, raw_locator)
