@@ -1,4 +1,5 @@
 const $ = (selector) => document.querySelector(selector);
+let chatTabs = [];
 
 function esc(value) {
   return String(value ?? "")
@@ -25,7 +26,26 @@ function flash(text, type = "") {
   node.textContent = text;
 }
 
+async function loadChatTabs() {
+  const all = await chrome.tabs.query({});
+  chatTabs = all.filter((tab) =>
+    (tab.url || "").startsWith("https://chatgpt.com/") ||
+    (tab.url || "").startsWith("https://chat.openai.com/")
+  );
+}
+
+function tabOptions(boundTabId) {
+  const options = ['<option value="">— chọn ChatGPT tab —</option>'];
+  for (const tab of chatTabs) {
+    const selected = tab.id === boundTabId ? " selected" : "";
+    const label = `${tab.id} · ${tab.title || tab.url || "ChatGPT"}`;
+    options.push(`<option value="${tab.id}"${selected}>${esc(label)}</option>`);
+  }
+  return options.join("");
+}
+
 async function render() {
+  await loadChatTabs();
   const response = await call({ type: "SALAMANDA_GET_CONTROLLER_STATE" });
   if (!response?.ok) {
     flash(response?.detail || response?.reason || "Không đọc được trạng thái controller", "error");
@@ -44,8 +64,8 @@ async function render() {
       <td><input class="interval" type="number" min="1" step="1" value="${esc(worker.interval_minutes)}" style="width:88px"></td>
       <td><input class="rollover" type="checkbox" ${worker.auto_rollover ? "checked" : ""}></td>
       <td>
-        <div class="mono">${worker.tab_id ?? "—"}</div>
-        ${worker.conversation_url ? `<a href="${esc(worker.conversation_url)}" target="_blank" rel="noreferrer">mở chat</a>` : `<span class="muted">chưa bind</span>`}
+        <select class="tab-picker" style="max-width:260px">${tabOptions(worker.tab_id)}</select>
+        ${worker.conversation_url ? `<div><a href="${esc(worker.conversation_url)}" target="_blank" rel="noreferrer">mở chat đang bind</a></div>` : `<div class="muted">chưa bind</div>`}
       </td>
       <td>
         <span class="status">${esc(worker.runtime_state)}</span>
@@ -55,6 +75,7 @@ async function render() {
       <td>
         <div class="toolbar">
           <button data-action="save">Lưu</button>
+          <button data-action="bind">Bind</button>
           <button data-action="run">Run now</button>
           <button data-action="replace">Chat mới</button>
         </div>
@@ -80,6 +101,14 @@ $("#workers").addEventListener("click", async (event) => {
       };
       const result = await call({ type: "SALAMANDA_UPDATE_WORKER", workerId, patch });
       flash(result?.ok ? `${workerId}: đã lưu lịch.` : `${workerId}: ${result?.reason || "lỗi lưu"}`, result?.ok ? "success" : "error");
+    } else if (action === "bind") {
+      const tabId = Number(row.querySelector(".tab-picker").value);
+      if (!Number.isInteger(tabId) || tabId <= 0) {
+        flash(`${workerId}: hãy chọn một ChatGPT tab.`, "error");
+      } else {
+        const result = await call({ type: "SALAMANDA_BIND_TAB", workerId, tabId });
+        flash(result?.ok ? `${workerId}: bind tab ${tabId} thành công.` : `${workerId}: ${result?.reason || "bind lỗi"}`, result?.ok ? "success" : "error");
+      }
     } else if (action === "run") {
       const result = await call({ type: "SALAMANDA_RUN_NOW", workerId });
       flash(result?.ok ? `${workerId}: đã dispatch thủ công.` : `${workerId}: ${result?.reason || "dispatch lỗi"}`, result?.ok ? "success" : "error");
