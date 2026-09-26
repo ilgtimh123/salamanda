@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Salamanda Worker Controller</title>
+  <link rel="stylesheet" href="ui.css" />
+</head>
+<body class="options-body">
+  <h1>Salamanda Worker Controller</h1>
+  <p>10 worker có lịch độc lập. Mỗi worker dùng alarm riêng, tab riêng và trạng thái riêng.</p>
+  <div id="timezone" class="small muted"></div>
+  <div class="toolbar">
+    <button id="open-all" class="primary">Mở tab cho worker chưa bind</button>
+    <button id="refresh">Tải lại trạng thái</button>
+  </div>
+  <div id="flash"></div>
+  <table>
+    <thead>
+      <tr>
+        <th>Worker</th>
+        <th>Bật</th>
+        <th>Mốc</th>
+        <th>Chu kỳ (phút)</th>
+        <th>Auto rollover</th>
+        <th>Tab</th>
+        <th>Runtime</th>
+        <th>Lần tới</th>
+        <th>Điều khiển</th>
+      </tr>
+    </thead>
+    <tbody id="workers"></tbody>
+  </table>
+  <script src="options.js"></script>
+</body>
+</html>
