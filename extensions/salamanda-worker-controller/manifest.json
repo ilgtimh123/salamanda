@@ -3,7 +3,7 @@
   "name": "Salamanda Worker Controller",
   "version": "0.1.0",
   "description": "Runs independent scheduled wake-ups for persistent ChatGPT worker tabs.",
-  "permissions": ["alarms", "storage", "tabs"],
+  "permissions": ["alarms", "storage", "tabs", "scripting"],
   "host_permissions": [
     "https://chatgpt.com/*",
     "https://chat.openai.com/*"
