@@ -20,7 +20,8 @@
     }
   ],
   "action": {
-    "default_title": "Salamanda Workers"
+    "default_title": "Salamanda Workers",
+    "default_popup": "launcher.html"
   },
   "options_page": "options.html"
 }
