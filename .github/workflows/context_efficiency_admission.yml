@@ -1,0 +1,93 @@
+name: Context efficiency runtime admission
+
+concurrency:
+  group: context-eff-admission-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/salamanda/context_efficiency.py'
+      - 'src/salamanda/runtime_context.py'
+      - 'src/salamanda/worker.py'
+      - 'tests/test_runtime_context.py'
+      - 'scripts/context_efficiency_admission.py'
+      - '.github/workflows/context_efficiency_admission.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-admission:
+    runs-on: self-hosted
+    timeout-minutes: 8
+    steps:
+      - name: Checkout exact PR commit
+        uses: actions/checkout@v4
+
+      - name: Runtime identity
+        run: |
+          set -euo pipefail
+          python3 --version
+          git rev-parse HEAD
+          sha256sum src/salamanda/context_efficiency.py src/salamanda/runtime_context.py src/salamanda/worker.py scripts/context_efficiency_admission.py
+
+      - name: Runtime fallback unit regressions
+        env:
+          PYTHONPATH: src
+        run: python3 -m unittest discover -s tests -p 'test_runtime_context.py' -v
+
+      - name: Execute production-code admission benchmark
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          mkdir -p reports/context_efficiency
+          python3 scripts/context_efficiency_admission.py | tee reports/context_efficiency/admission_result.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open('reports/context_efficiency/admission_result.json',encoding='utf-8'))
+          assert d['overall_result']=='PASS', d
+          assert d['passed']==8 and d['total']==8, d
+          assert d['benchmark']['retry_reduction_ratio'] >= 0.80, d
+          assert d['benchmark']['prompt_reduction_ratio'] >= 0.75, d
+          print('CONTEXT_EFFICIENCY_ADMISSION=8/8_PASS')
+          PY
+
+      - name: Negative mutation must be detected
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('src/salamanda/runtime_context.py')
+          src=p.read_text(encoding='utf-8')
+          needle='return self._selection(raw_text, raw_locator, raw_text, False, "STALE_SOURCE_RAW")'
+          replacement='return self._selection(raw_text, raw_locator, record.compact_text, True, "BROKEN_ACCEPT_STALE")'
+          assert needle in src
+          p.write_text(src.replace(needle,replacement,1),encoding='utf-8')
+          PY
+          set +e
+          python3 scripts/context_efficiency_admission.py > reports/context_efficiency/negative_mutation_result.json
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          python3 - <<'PY'
+          import json
+          d=json.load(open('reports/context_efficiency/negative_mutation_result.json',encoding='utf-8'))
+          assert d['overall_result']=='FAIL', d
+          failed=[c['name'] for c in d['cases'] if not c['pass']]
+          assert 'stale_source_raw_fallback' in failed, d
+          print('NEGATIVE_MUTATION_DETECTED', ','.join(failed))
+          PY
+          git restore src/salamanda/runtime_context.py
+
+      - name: Upload runtime admission evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-efficiency-runtime-admission
+          path: reports/context_efficiency/
+          if-no-files-found: error
+          retention-days: 90
