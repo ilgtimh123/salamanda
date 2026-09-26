@@ -73,8 +73,8 @@ jobs:
           import json
           d=json.load(open('reports/context_efficiency/t75_policy_authority_result.json',encoding='utf-8'))
           assert d['overall_result']=='PASS', d
-          assert d['passed']==7 and d['total']==7, d
-          print('T75_POLICY_AUTHORITY=7/7_PASS')
+          assert d['passed']==8 and d['total']==8, d
+          print('T75_POLICY_AUTHORITY=8/8_PASS')
           PY
 
       - name: Existing stale-source negative mutation must be detected
