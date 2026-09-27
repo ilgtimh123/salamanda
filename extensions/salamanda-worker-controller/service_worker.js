@@ -2,11 +2,24 @@ const STORAGE_KEY = "salamanda_worker_controller_v1";
 const DISPATCH_PREFIX = "dispatch:";
 const RETRY_PREFIX = "retry:";
 const POLL_PREFIX = "poll:";
-const RETRY_DELAY_MS = 15_000;
-const POLL_DELAY_MS = 20_000;
-const POLL_RUNNING_MS = 30_000;
+const MIN_ALARM_DELAY_MS = 30_000;
+const RETRY_DELAY_MS = MIN_ALARM_DELAY_MS;
+const POLL_DELAY_MS = MIN_ALARM_DELAY_MS;
+const POLL_RUNNING_MS = MIN_ALARM_DELAY_MS;
 const MAX_STATUS_POLLS = 120;
 const CHATGPT_URL = "https://chatgpt.com/";
+
+// All controller state currently lives in one chrome.storage.local blob. Chrome
+// event callbacks may overlap across await points, so every external mutation
+// entrypoint must run through this queue to prevent stale read-modify-write
+// snapshots from overwriting another guard's state.
+let controllerOperationQueue = Promise.resolve();
+
+function serializeControllerOperation(operation) {
+  const next = controllerOperationQueue.then(() => operation());
+  controllerOperationQueue = next.catch(() => {});
+  return next;
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -123,11 +136,13 @@ async function scheduleWorker(workerId, fromMs = Date.now()) {
 }
 
 async function scheduleRetry(workerId, delayMs = RETRY_DELAY_MS) {
-  await chrome.alarms.create(`${RETRY_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+  const boundedDelayMs = Math.max(MIN_ALARM_DELAY_MS, Number(delayMs) || RETRY_DELAY_MS);
+  await chrome.alarms.create(`${RETRY_PREFIX}${workerId}`, { when: Date.now() + boundedDelayMs });
 }
 
 async function schedulePoll(workerId, delayMs = POLL_DELAY_MS) {
-  await chrome.alarms.create(`${POLL_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+  const boundedDelayMs = Math.max(MIN_ALARM_DELAY_MS, Number(delayMs) || POLL_DELAY_MS);
+  await chrome.alarms.create(`${POLL_PREFIX}${workerId}`, { when: Date.now() + boundedDelayMs });
 }
 
 async function reconcileSchedules() {
@@ -354,8 +369,15 @@ async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = 
     return;
   }
 
+  if (reason === "auth_required" || reason === "captcha_required") {
+    current.pending.status = reason === "auth_required" ? "AUTH_REQUIRED" : "CAPTCHA_REQUIRED";
+    current.runtime_state = "WAITING_USER";
+    await saveState(refreshed);
+    return;
+  }
+
   if (
-    reason === "composer_missing" &&
+    reason === "conversation_limit" &&
     current.auto_rollover &&
     current.ever_bound &&
     current.pending.rollover_count < 1
@@ -364,6 +386,22 @@ async function dispatchAttempt(workerId, slotKey, scheduledTime, reusePending = 
     await openReplacementTab(current);
     await saveState(refreshed);
     await scheduleRetry(workerId);
+    return;
+  }
+
+  if (reason === "conversation_limit") {
+    current.pending.status = "FAILED";
+    current.runtime_state = "WAITING_USER";
+    current.last_error = "Conversation limit was detected but automatic rollover is unavailable or already exhausted.";
+    await saveState(refreshed);
+    return;
+  }
+
+  if (reason === "composer_missing") {
+    current.pending.status = "VERIFY";
+    current.runtime_state = "VERIFY";
+    current.last_error = "ChatGPT composer is unavailable for an unclassified reason; automatic rollover is refused.";
+    await saveState(refreshed);
     return;
   }
 
@@ -399,6 +437,20 @@ async function pollWorker(workerId) {
   if (!result?.ok) {
     worker.runtime_state = "VERIFY";
     worker.last_error = result?.reason || "status_probe_failed";
+    await saveState(state);
+    return;
+  }
+
+  if (result.pageGateReason === "auth_required" || result.pageGateReason === "captcha_required") {
+    worker.runtime_state = "WAITING_USER";
+    worker.last_error = result.pageGateReason;
+    await saveState(state);
+    return;
+  }
+
+  if (result.pageGateReason === "conversation_limit" && !result.nonceSeen) {
+    worker.runtime_state = "VERIFY";
+    worker.last_error = "Conversation limit appeared after submission and the dispatch nonce is not visible; automatic replay is refused.";
     await saveState(state);
     return;
   }
@@ -456,21 +508,27 @@ async function initialize() {
   await reconcileSchedules();
 }
 
-chrome.runtime.onInstalled.addListener(() => void initialize());
-chrome.runtime.onStartup.addListener(() => void initialize());
+chrome.runtime.onInstalled.addListener(() => {
+  void serializeControllerOperation(initialize);
+});
+chrome.runtime.onStartup.addListener(() => {
+  void serializeControllerOperation(initialize);
+});
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name.startsWith(DISPATCH_PREFIX)) {
-    void handleDispatchAlarm(alarm.name.slice(DISPATCH_PREFIX.length), alarm.scheduledTime);
-  } else if (alarm.name.startsWith(RETRY_PREFIX)) {
-    void handleRetryAlarm(alarm.name.slice(RETRY_PREFIX.length));
-  } else if (alarm.name.startsWith(POLL_PREFIX)) {
-    void pollWorker(alarm.name.slice(POLL_PREFIX.length));
-  }
+  void serializeControllerOperation(async () => {
+    if (alarm.name.startsWith(DISPATCH_PREFIX)) {
+      await handleDispatchAlarm(alarm.name.slice(DISPATCH_PREFIX.length), alarm.scheduledTime);
+    } else if (alarm.name.startsWith(RETRY_PREFIX)) {
+      await handleRetryAlarm(alarm.name.slice(RETRY_PREFIX.length));
+    } else if (alarm.name.startsWith(POLL_PREFIX)) {
+      await pollWorker(alarm.name.slice(POLL_PREFIX.length));
+    }
+  });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  void (async () => {
+  void serializeControllerOperation(async () => {
     const state = await ensureState();
     let changed = false;
     for (const worker of state.workers) {
@@ -482,11 +540,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       }
     }
     if (changed) await saveState(state);
-  })();
+  });
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  void (async () => {
+  void serializeControllerOperation(async () => {
     try {
       if (message?.type === "SALAMANDA_GET_CONTROLLER_STATE") {
         sendResponse({ ok: true, state: await ensureState() });
@@ -583,8 +641,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } catch (error) {
       sendResponse({ ok: false, reason: "controller_error", detail: String(error) });
     }
-  })();
+  });
   return true;
 });
 
-void initialize();
+void serializeControllerOperation(initialize);
