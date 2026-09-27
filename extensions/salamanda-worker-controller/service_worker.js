@@ -2,11 +2,24 @@ const STORAGE_KEY = "salamanda_worker_controller_v1";
 const DISPATCH_PREFIX = "dispatch:";
 const RETRY_PREFIX = "retry:";
 const POLL_PREFIX = "poll:";
-const RETRY_DELAY_MS = 15_000;
-const POLL_DELAY_MS = 20_000;
-const POLL_RUNNING_MS = 30_000;
+const MIN_ALARM_DELAY_MS = 30_000;
+const RETRY_DELAY_MS = MIN_ALARM_DELAY_MS;
+const POLL_DELAY_MS = MIN_ALARM_DELAY_MS;
+const POLL_RUNNING_MS = MIN_ALARM_DELAY_MS;
 const MAX_STATUS_POLLS = 120;
 const CHATGPT_URL = "https://chatgpt.com/";
+
+// All controller state currently lives in one chrome.storage.local blob. Chrome
+// event callbacks may overlap across await points, so every external mutation
+// entrypoint must run through this queue to prevent stale read-modify-write
+// snapshots from overwriting another guard's state.
+let controllerOperationQueue = Promise.resolve();
+
+function serializeControllerOperation(operation) {
+  const next = controllerOperationQueue.then(() => operation());
+  controllerOperationQueue = next.catch(() => {});
+  return next;
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -123,11 +136,13 @@ async function scheduleWorker(workerId, fromMs = Date.now()) {
 }
 
 async function scheduleRetry(workerId, delayMs = RETRY_DELAY_MS) {
-  await chrome.alarms.create(`${RETRY_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+  const boundedDelayMs = Math.max(MIN_ALARM_DELAY_MS, Number(delayMs) || RETRY_DELAY_MS);
+  await chrome.alarms.create(`${RETRY_PREFIX}${workerId}`, { when: Date.now() + boundedDelayMs });
 }
 
 async function schedulePoll(workerId, delayMs = POLL_DELAY_MS) {
-  await chrome.alarms.create(`${POLL_PREFIX}${workerId}`, { when: Date.now() + delayMs });
+  const boundedDelayMs = Math.max(MIN_ALARM_DELAY_MS, Number(delayMs) || POLL_DELAY_MS);
+  await chrome.alarms.create(`${POLL_PREFIX}${workerId}`, { when: Date.now() + boundedDelayMs });
 }
 
 async function reconcileSchedules() {
@@ -456,21 +471,27 @@ async function initialize() {
   await reconcileSchedules();
 }
 
-chrome.runtime.onInstalled.addListener(() => void initialize());
-chrome.runtime.onStartup.addListener(() => void initialize());
+chrome.runtime.onInstalled.addListener(() => {
+  void serializeControllerOperation(initialize);
+});
+chrome.runtime.onStartup.addListener(() => {
+  void serializeControllerOperation(initialize);
+});
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name.startsWith(DISPATCH_PREFIX)) {
-    void handleDispatchAlarm(alarm.name.slice(DISPATCH_PREFIX.length), alarm.scheduledTime);
-  } else if (alarm.name.startsWith(RETRY_PREFIX)) {
-    void handleRetryAlarm(alarm.name.slice(RETRY_PREFIX.length));
-  } else if (alarm.name.startsWith(POLL_PREFIX)) {
-    void pollWorker(alarm.name.slice(POLL_PREFIX.length));
-  }
+  void serializeControllerOperation(async () => {
+    if (alarm.name.startsWith(DISPATCH_PREFIX)) {
+      await handleDispatchAlarm(alarm.name.slice(DISPATCH_PREFIX.length), alarm.scheduledTime);
+    } else if (alarm.name.startsWith(RETRY_PREFIX)) {
+      await handleRetryAlarm(alarm.name.slice(RETRY_PREFIX.length));
+    } else if (alarm.name.startsWith(POLL_PREFIX)) {
+      await pollWorker(alarm.name.slice(POLL_PREFIX.length));
+    }
+  });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  void (async () => {
+  void serializeControllerOperation(async () => {
     const state = await ensureState();
     let changed = false;
     for (const worker of state.workers) {
@@ -482,11 +503,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       }
     }
     if (changed) await saveState(state);
-  })();
+  });
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  void (async () => {
+  void serializeControllerOperation(async () => {
     try {
       if (message?.type === "SALAMANDA_GET_CONTROLLER_STATE") {
         sendResponse({ ok: true, state: await ensureState() });
@@ -583,8 +604,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } catch (error) {
       sendResponse({ ok: false, reason: "controller_error", detail: String(error) });
     }
-  })();
+  });
   return true;
 });
 
-void initialize();
+void serializeControllerOperation(initialize);
