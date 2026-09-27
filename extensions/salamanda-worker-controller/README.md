@@ -1,98 +1,86 @@
-# Salamanda Worker Controller
+# Salamanda Guard Controller
 
-Chrome/Edge Manifest V3 extension that keeps ten persistent ChatGPT worker tabs on independent schedules without relying on ChatGPT Scheduled Tasks as the wake-up transport.
+Chrome/Edge Manifest V3 extension that keeps ten persistent ChatGPT **guard tabs** on independent schedules. A guard is only an alarm/wake transport. It is not a Factory worker, executor, queue owner, project router, or source of truth.
 
-## Default worker ring
+Factory authority remains in current `GPT-CONTROL-CORE` + canonical `GPT-DISPATCH`. Physical execution remains in Salamanda executors.
 
-| Worker | Default anchor | Interval |
-|---|---:|---:|
-| W00 | :00 | 60 min |
-| W06 | :06 | 60 min |
-| W12 | :12 | 60 min |
-| W18 | :18 | 60 min |
-| W24 | :24 | 60 min |
-| W30 | :30 | 60 min |
-| W36 | :36 | 60 min |
-| W42 | :42 | 60 min |
-| W48 | :48 | 60 min |
-| W54 | :54 | 60 min |
+## Default guard ring
 
-Every worker owns its own one-shot `chrome.alarms` schedule, tab binding, retry budget, dispatch nonce and runtime status. Changing one worker does not rewrite another worker's alarm.
+The current Factory roster contains five worker identities. Each worker gets one primary guard and one six-minute-later backup/recovery guard:
 
-The six-minute staggering is only the default. Each row in the options page can use a different anchor and interval.
+| Guard | Candidate Factory worker | Role | Default anchor |
+|---|---|---|---:|
+| G00 | W00 | primary | :00 |
+| G06 | W00 | backup | :06 |
+| G12 | W12 | primary | :12 |
+| G18 | W12 | backup | :18 |
+| G24 | W24 | primary | :24 |
+| G30 | W24 | backup | :30 |
+| G36 | W36 | primary | :36 |
+| G42 | W36 | backup | :42 |
+| G48 | W48 | primary | :48 |
+| G54 | W48 | backup | :54 |
 
-## Dispatch model
+Every guard owns its own one-shot `chrome.alarms` schedule, ChatGPT tab binding, retry state and nonce. There is no background-tab `setInterval`.
 
-The extension sends a minimal wake-up prompt only. It does not embed project state or a copy of FactoryOS policy. Each wake-up tells the worker to read current `nguyen1234asdasd/GPT-CONTROL-CORE/BOOTSTRAP.md` and current canonical Dispatch.
+The backup guard does **not** create a second Factory worker. Its wake prompt tells ChatGPT to re-read current Core/Dispatch and use the mapped worker identity only if the current roster still contains it and current Shift/lease rules authorize claim/resume. A fresh authoritative session therefore causes the backup conversation to defer rather than duplicate work. A stale/lost session can follow the normal rollover/recovery path.
 
-A dispatch is prepared with a unique nonce before browser interaction. Before any retry, the content script checks the current conversation for that nonce so a service-worker restart, tab reload, discarded tab or uncertain send acknowledgement does not blindly duplicate the prompt.
+## Wake prompt contract
 
-A worker is not considered complete merely because the composer cleared. The controller waits until the dispatch nonce is visible and an assistant response exists after that nonce. Status polling is bounded; an ambiguous result converges to `VERIFY` instead of looping forever.
+The extension deliberately knows almost nothing about Factory work. It does not carry project/task/branch/result state. A wake contains only:
 
-Runtime states include `UNBOUND`, `WAITING_BIND`, `WAKING`, `PREPARED`, `RETRY_WAIT`, `EXTERNAL_BUSY`, `SUBMITTED`, `RUNNING`, `IDLE`, `VERIFY`, `TAB_MISSING` and `WAITING_USER`.
+- guard identity and primary/backup role;
+- candidate current Factory worker identity;
+- pointer to current `GPT-CONTROL-CORE/BOOTSTRAP.md`;
+- instruction to use current Core + canonical Dispatch;
+- instruction to defer if another session is fresh;
+- a unique browser guard nonce.
 
-## Background-tab and restart behavior
+GPT then performs supervision/reasoning. Salamanda performs machine execution.
 
-Scheduling lives in the Manifest V3 service worker, not inside the ChatGPT page. There is no `setInterval` dependency on background-tab timers.
+## Browser-only runtime state
 
-At extension/browser startup, dispatch, retry and status-poll alarms are reconstructed from durable `chrome.storage.local` state. A pending wake therefore keeps its slot identity and nonce across service-worker suspension or browser restart.
+The controller may record browser transport states such as `UNBOUND`, `WAKING`, `SUBMITTED`, `RUNNING`, `IDLE`, `VERIFY`, `TAB_MISSING`, `EXTERNAL_BUSY` and `WAITING_USER`. These are **not** Factory Work Order states and never override Core/Dispatch.
 
-If a bound tab is discarded, the controller reloads it and retries later with the same pending dispatch. If a previously bound tab is closed and auto-rollover is enabled, the controller can open one fresh ChatGPT tab and continue with the same worker identity. Rollover is bounded: persistent failure becomes `WAITING_USER` rather than an unbounded new-tab loop.
+A submitted wake is considered observed complete only after the nonce-bearing user wake exists and an assistant response follows it. Retry and rollover are bounded. Existing user drafts are never overwritten.
 
-If an existing ChatGPT page has survived an extension reload and no longer has the content-script receiver, the service worker uses the `scripting` permission to inject the current content script and retries the message once.
+## Restart and migration
 
-Initial unbound workers do not spawn tabs automatically during a scheduled run; use **Open tabs for unbound workers** in the options page.
+At browser/extension startup, alarms are rebuilt from `chrome.storage.local`. Guard v2 migrates old v1 tab bindings by the scheduled anchor (`:00`, `:06`, ...), not by the old fake worker IDs, so an existing ten-tab setup can keep its physical tab associations.
 
-## Independent worker ownership
+If a tab is discarded, it is reloaded and the same pending nonce is retried. If a previously bound tab is closed and auto-rollover is enabled, one replacement tab may be opened. Persistent failure converges to `WAITING_USER` instead of opening tabs forever.
 
-A browser tab can belong to only one worker. The controller rejects a bind if another worker already owns that tab. Tab order is never worker identity; the stored browser tab ID is.
+Chrome alarm retry/poll delays are 30 seconds to match practical MV3 alarm granularity; the production wake ring itself remains six minutes apart.
 
-If a worker is already processing a previously submitted wake when its next slot arrives, the controller records the new slot as skipped instead of submitting a second prompt into the active conversation.
+## Install / cutover
 
-If ChatGPT is already generating for another user action, the scheduled wake is treated as externally busy rather than repeatedly pressing the UI.
+1. Open Chrome/Edge extensions and enable Developer mode.
+2. Load unpacked: `extensions/salamanda-worker-controller`.
+3. Open the extension controller.
+4. Open/create ten ChatGPT conversations or use the button to create unbound tabs.
+5. Bind one unique tab to each guard G00..G54.
+6. Verify timezone is `Asia/Ho_Chi_Minh`.
+7. Use **Wake now** on one guard and confirm it reads current Core/Dispatch and does not claim authority when another current session is fresh.
+8. Test a backup guard while the primary session is fresh: it should defer under current Shift protocol.
+9. Test stale/lost-session recovery separately before relying on automatic rollover.
+10. Disable any overlapping ChatGPT Scheduled Tasks that wake the same Factory slots.
 
-If the user has typed text into the composer, automation does **not** erase or replace that draft. The worker moves to `WAITING_USER` so the draft can be handled explicitly.
+No Core roster expansion is required for these ten guards. The current five Factory workers remain the authoritative identities until a separately governed Core promotion changes them.
 
-## Install on Chrome / Edge
+## Safety invariants
 
-1. Open the browser extensions page and enable Developer mode.
-2. Choose **Load unpacked**.
-3. Select this `extensions/salamanda-worker-controller` directory.
-4. Click the Salamanda extension icon and open the controller.
-5. Open or create ten ChatGPT tabs. The controller can create missing tabs automatically.
-6. For each worker, select the intended ChatGPT tab in the row and press **Bind**.
-7. Verify timezone. Production default expects `Asia/Ho_Chi_Minh`.
-8. Use **Run now** on one worker first. Confirm the prompt is submitted exactly once, the response starts, and the row returns to `IDLE` only after an assistant response follows the nonce-bearing wake message.
-9. Test one recovery case by reloading the extension or discarding/reloading a bound tab and verify the same pending dispatch is reconciled rather than duplicated.
-10. After live verification, enable the intended schedules and retire overlapping legacy wake transports for those workers. Do not keep both a ChatGPT Scheduled Task and the browser controller active for the same worker slot.
-
-## Cutover sequence
-
-Recommended production order:
-
-1. Merge/install this extension while the existing FactoryOS roster remains unchanged.
-2. Bind and smoke-test one existing worker with schedules disabled or with no overlapping legacy wake at that slot.
-3. Bind all ten ChatGPT tabs and verify one-to-one tab ownership.
-4. Promote the matching Core worker roster/control-generation change.
-5. Disable overlapping legacy ChatGPT Scheduled Tasks for the migrated worker slots.
-6. Enable/verify all ten browser schedules and observe at least one complete ring.
-
-The browser extension is only a wake transport. Canonical ownership, work selection, recovery and completion still come from current Core + Dispatch.
-
-## Safety / recovery invariants
-
-- Tab order is never identity; the stored browser tab ID is.
-- One tab cannot be bound to two workers.
-- A closed/discarded/reloaded document is treated as a new UI context and elements are rediscovered.
-- Pending dispatch identity is persisted before tab recovery is attempted.
-- A prompt send is not considered complete merely because the input cleared.
-- Retry, rollover and ambiguous-status polling are bounded.
+- Guard ID is not Factory worker ID.
+- Two guards may map to one Factory worker, but each guard binds one distinct ChatGPT tab.
+- One tab cannot be bound to multiple guard slots.
+- A backup wake cannot bypass current Core session/lease authority.
+- Browser state cannot authorize a Factory write.
+- Prompt text is a bootloader, not durable project state.
 - Existing user drafts are never overwritten.
-- A busy/generating page is not spammed with repeated wake prompts.
-- Browser/service-worker restart reconstructs retry and poll state from durable storage.
-- The extension never reads or persists ChatGPT cookies, session tokens or account credentials.
-- The browser UI is only a wake transport. Canonical Factory state stays in Core + Dispatch.
+- Busy ChatGPT pages are not repeatedly spammed.
+- Nonces make uncertain browser resend idempotency-aware.
+- The extension never reads/persists ChatGPT cookies, tokens, or account credentials.
+- Machine work belongs to Salamanda executors, not the browser extension.
 
-## Development validation
+## Validation
 
-`tests/test_browser_worker_controller.py` validates the manifest, ten-worker defaults, unique staggered anchors, independent alarm naming, bootloader prompt pointer, absence of `setInterval`, nonce idempotency, restart reconciliation, exclusive tab ownership, draft preservation, bounded rollover/status verification and content-script reinjection support.
+`tests/test_browser_worker_controller.py` verifies the 10 guard slots, two-guards-per-current-worker mapping, six-minute independent alarms, primary/backup roles, wake-only authority language, legacy binding migration, 30-second recovery alarm semantics, nonce reconciliation, bounded rollover, exclusive tab ownership, draft preservation and assistant-response completion detection.

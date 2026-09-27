@@ -1,17 +1,17 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "expected_timezone": "Asia/Ho_Chi_Minh",
   "default_interval_minutes": 60,
   "workers": [
-    {"worker_id":"W00","anchor_time":"00:00","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W06","anchor_time":"00:06","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W12","anchor_time":"00:12","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W18","anchor_time":"00:18","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W24","anchor_time":"00:24","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W30","anchor_time":"00:30","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W36","anchor_time":"00:36","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W42","anchor_time":"00:42","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W48","anchor_time":"00:48","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
-    {"worker_id":"W54","anchor_time":"00:54","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2}
+    {"worker_id":"G00","factory_worker_id":"W00","guard_role":"primary","anchor_time":"00:00","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G06","factory_worker_id":"W00","guard_role":"backup","anchor_time":"00:06","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G12","factory_worker_id":"W12","guard_role":"primary","anchor_time":"00:12","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G18","factory_worker_id":"W12","guard_role":"backup","anchor_time":"00:18","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G24","factory_worker_id":"W24","guard_role":"primary","anchor_time":"00:24","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G30","factory_worker_id":"W24","guard_role":"backup","anchor_time":"00:30","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G36","factory_worker_id":"W36","guard_role":"primary","anchor_time":"00:36","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G42","factory_worker_id":"W36","guard_role":"backup","anchor_time":"00:42","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G48","factory_worker_id":"W48","guard_role":"primary","anchor_time":"00:48","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2},
+    {"worker_id":"G54","factory_worker_id":"W48","guard_role":"backup","anchor_time":"00:54","interval_minutes":60,"enabled":true,"auto_rollover":true,"max_retries":2}
   ]
 }

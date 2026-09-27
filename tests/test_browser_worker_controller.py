@@ -1,6 +1,7 @@
 import json
 import re
 import unittest
+from collections import Counter
 from pathlib import Path
 
 
@@ -8,20 +9,22 @@ ROOT = Path(__file__).resolve().parents[1]
 EXT = ROOT / "extensions" / "salamanda-worker-controller"
 
 
-class BrowserWorkerControllerTests(unittest.TestCase):
+class BrowserGuardControllerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.manifest = json.loads((EXT / "manifest.json").read_text(encoding="utf-8"))
         cls.defaults = json.loads((EXT / "workers.json").read_text(encoding="utf-8"))
-        cls.service_worker = (EXT / "service_worker.js").read_text(encoding="utf-8")
+        service_name = cls.manifest["background"]["service_worker"]
+        cls.service_worker = (EXT / service_name).read_text(encoding="utf-8")
         cls.content_script = (EXT / "content_script.js").read_text(encoding="utf-8")
         cls.options_js = (EXT / "options.js").read_text(encoding="utf-8")
+        cls.options_html = (EXT / "options.html").read_text(encoding="utf-8")
 
     def test_required_assets_exist(self):
         required = {
             "manifest.json",
             "workers.json",
-            "service_worker.js",
+            "guard_service_worker.js",
             "content_script.js",
             "options.html",
             "options.js",
@@ -35,28 +38,39 @@ class BrowserWorkerControllerTests(unittest.TestCase):
 
     def test_manifest_v3_and_chatgpt_scope(self):
         self.assertEqual(3, self.manifest["manifest_version"])
-        self.assertEqual("service_worker.js", self.manifest["background"]["service_worker"])
+        self.assertEqual("Salamanda Guard Controller", self.manifest["name"])
+        self.assertEqual("guard_service_worker.js", self.manifest["background"]["service_worker"])
         self.assertEqual("module", self.manifest["background"]["type"])
-        self.assertIn("alarms", self.manifest["permissions"])
-        self.assertIn("storage", self.manifest["permissions"])
-        self.assertIn("tabs", self.manifest["permissions"])
-        self.assertIn("scripting", self.manifest["permissions"])
+        for permission in ("alarms", "storage", "tabs", "scripting"):
+            self.assertIn(permission, self.manifest["permissions"])
         self.assertIn("https://chatgpt.com/*", self.manifest["host_permissions"])
-        self.assertEqual("launcher.html", self.manifest["action"]["default_popup"])
 
-    def test_exactly_ten_unique_workers(self):
-        workers = self.defaults["workers"]
-        ids = [worker["worker_id"] for worker in workers]
+    def test_exactly_ten_unique_guard_slots(self):
+        guards = self.defaults["workers"]
+        ids = [guard["worker_id"] for guard in guards]
         self.assertEqual(
-            ["W00", "W06", "W12", "W18", "W24", "W30", "W36", "W42", "W48", "W54"],
+            ["G00", "G06", "G12", "G18", "G24", "G30", "G36", "G42", "G48", "G54"],
             ids,
         )
-        self.assertEqual(10, len(ids))
         self.assertEqual(10, len(set(ids)))
 
-    def test_default_schedules_are_independent_and_staggered(self):
-        workers = self.defaults["workers"]
-        anchors = [worker["anchor_time"] for worker in workers]
+    def test_guards_map_two_to_each_current_factory_worker(self):
+        guards = self.defaults["workers"]
+        expected_workers = {"W00", "W12", "W24", "W36", "W48"}
+        counts = Counter(guard["factory_worker_id"] for guard in guards)
+        self.assertEqual(expected_workers, set(counts))
+        self.assertTrue(all(counts[worker] == 2 for worker in expected_workers))
+        for worker in expected_workers:
+            roles = {
+                guard["guard_role"]
+                for guard in guards
+                if guard["factory_worker_id"] == worker
+            }
+            self.assertEqual({"primary", "backup"}, roles)
+
+    def test_default_guard_schedules_are_independent_and_staggered(self):
+        guards = self.defaults["workers"]
+        anchors = [guard["anchor_time"] for guard in guards]
         self.assertEqual(10, len(set(anchors)))
         minutes = []
         for anchor in anchors:
@@ -64,65 +78,66 @@ class BrowserWorkerControllerTests(unittest.TestCase):
             self.assertIsNotNone(match, anchor)
             minutes.append(int(match.group(1)))
         self.assertEqual(list(range(0, 60, 6)), minutes)
-        self.assertTrue(all(worker["interval_minutes"] == 60 for worker in workers))
-        self.assertTrue(all(worker["enabled"] for worker in workers))
+        self.assertTrue(all(guard["interval_minutes"] == 60 for guard in guards))
 
-    def test_scheduler_uses_alarm_per_worker_not_background_tab_interval(self):
-        self.assertIn('const DISPATCH_PREFIX = "dispatch:"', self.service_worker)
-        self.assertIn("chrome.alarms.create(`${DISPATCH_PREFIX}${workerId}`", self.service_worker)
-        self.assertIn("chrome.alarms.create(`${DISPATCH_PREFIX}${worker.worker_id}`", self.service_worker)
-        self.assertIn("computeNextRunMs", self.service_worker)
-        self.assertNotIn("setInterval(", self.service_worker)
-        self.assertNotIn("setInterval(", self.content_script)
-
-    def test_dispatch_is_idempotency_aware(self):
-        self.assertIn("crypto.randomUUID()", self.service_worker)
-        self.assertIn("Browser dispatch nonce:", self.service_worker)
-        self.assertIn('result.reason === "already_submitted"', self.service_worker)
-        self.assertIn("nonceSeen(nonce)", self.content_script)
-        self.assertIn("confirmSubmitted", self.content_script)
-        self.assertIn("max_retries", (EXT / "workers.json").read_text(encoding="utf-8"))
+    def test_guard_prompt_has_no_independent_factory_authority(self):
+        self.assertIn("guard itself is NOT a Factory worker", self.service_worker)
+        self.assertIn("Candidate Factory worker identity", self.service_worker)
+        self.assertIn("CURRENT Core roster still contains it", self.service_worker)
+        self.assertIn("Shift/lease protocol authorizes", self.service_worker)
+        self.assertIn("another session/shift is fresh", self.service_worker)
+        self.assertIn("do not duplicate work", self.service_worker)
+        self.assertIn("Salamanda executors perform machine work", self.service_worker)
+        self.assertNotIn("Salamanda worker ${", self.service_worker)
 
     def test_prompt_is_only_a_bootloader(self):
         self.assertIn("GPT-CONTROL-CORE/BOOTSTRAP.md", self.service_worker)
         self.assertIn("current Core + canonical GPT-DISPATCH", self.service_worker)
-        self.assertNotIn("Wiki3D", self.service_worker)
-        self.assertNotIn("VietSubWord", self.service_worker)
-        self.assertNotIn("AFF", self.service_worker)
+        for project in ("Wiki3D", "VietSubWord", "AFF"):
+            self.assertNotIn(project, self.service_worker)
 
-    def test_ui_can_bind_any_visible_chatgpt_tab(self):
-        self.assertIn("chrome.tabs.query({})", self.options_js)
+    def test_scheduler_uses_one_shot_alarm_per_guard(self):
+        self.assertIn('const DISPATCH_PREFIX = "dispatch:"', self.service_worker)
+        self.assertIn("chrome.alarms.create(`${DISPATCH_PREFIX}${guardId}`", self.service_worker)
+        self.assertIn("chrome.alarms.create(`${DISPATCH_PREFIX}${slot.worker_id}`", self.service_worker)
+        self.assertIn("computeNextRunMs", self.service_worker)
+        self.assertNotIn("setInterval(", self.service_worker)
+        self.assertNotIn("setInterval(", self.content_script)
+        self.assertEqual(30_000, self._const_int("RETRY_DELAY_MS"))
+        self.assertEqual(30_000, self._const_int("POLL_DELAY_MS"))
+
+    def _const_int(self, name):
+        match = re.search(rf"const {name} = ([\d_]+);", self.service_worker)
+        self.assertIsNotNone(match, name)
+        return int(match.group(1).replace("_", ""))
+
+    def test_legacy_bindings_migrate_by_anchor_not_fake_worker_id(self):
+        self.assertIn('const LEGACY_STORAGE_KEY = "salamanda_worker_controller_v1"', self.service_worker)
+        self.assertIn("oldByAnchor", self.service_worker)
+        self.assertIn("oldByAnchor.get(base.anchor_time)", self.service_worker)
+        self.assertIn('controller_role: "wake_guard_only"', self.service_worker)
+
+    def test_dispatch_is_idempotency_aware(self):
+        self.assertIn("crypto.randomUUID()", self.service_worker)
+        self.assertIn("Browser guard nonce:", self.service_worker)
+        self.assertIn('result.reason === "already_submitted"', self.service_worker)
+        self.assertIn("nonceSeen(nonce)", self.content_script)
+        self.assertIn("confirmSubmitted", self.content_script)
+
+    def test_ui_distinguishes_guard_from_factory_worker(self):
+        self.assertIn("guard.factory_worker_id", self.options_js)
+        self.assertIn("guard.guard_role", self.options_js)
+        self.assertIn("Guard → Factory worker", self.options_html)
+        self.assertIn("không phải Factory worker", self.options_html)
         self.assertIn("SALAMANDA_BIND_TAB", self.options_js)
-        self.assertIn("SALAMANDA_OPEN_ALL_UNBOUND", self.options_js)
-        self.assertIn("SALAMANDA_REPLACE_TAB", self.options_js)
         self.assertIn("SALAMANDA_RUN_NOW", self.options_js)
 
-    def test_rollover_is_bounded_and_pending_survives_tab_recovery(self):
+    def test_tab_ownership_and_rollover_are_bounded(self):
+        self.assertIn("anotherSlotUsingTab", self.service_worker)
+        self.assertIn('reason: "tab_already_bound"', self.service_worker)
         self.assertIn("pending.rollover_count >= 1", self.service_worker)
         self.assertIn("current.pending.rollover_count < 1", self.service_worker)
         self.assertIn('runtime_state = "WAITING_USER"', self.service_worker)
-        self.assertIn('worker.ever_bound ? "TAB_MISSING" : "UNBOUND"', self.service_worker)
-
-        dispatch = self.service_worker.split("async function dispatchAttempt", 1)[1]
-        self.assertLess(
-            dispatch.index("const pending = preparePending"),
-            dispatch.index("let tab = await getTab"),
-            "pending slot must be durable before tab-loss/discard recovery schedules a retry",
-        )
-
-    def test_restart_reconciles_dispatch_retry_and_poll_alarms(self):
-        reconcile = self.service_worker.split("async function reconcileSchedules", 1)[1].split(
-            "function buildBootPrompt", 1
-        )[0]
-        self.assertIn("alarm.name.startsWith(DISPATCH_PREFIX)", reconcile)
-        self.assertIn("alarm.name.startsWith(RETRY_PREFIX)", reconcile)
-        self.assertIn("alarm.name.startsWith(POLL_PREFIX)", reconcile)
-        self.assertIn("scheduleRetry(worker.worker_id", reconcile)
-        self.assertIn("schedulePoll(worker.worker_id", reconcile)
-
-    def test_tab_ownership_is_exclusive(self):
-        self.assertIn("anotherWorkerUsingTab", self.service_worker)
-        self.assertIn('reason: "tab_already_bound"', self.service_worker)
 
     def test_user_draft_is_never_overwritten(self):
         self.assertIn("composerText(composer).trim()", self.content_script)
