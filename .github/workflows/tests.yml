@@ -5,10 +5,12 @@ concurrency:
   cancel-in-progress: true
 
 on:
+  # Feature work is validated by the pull_request trigger below. Running both
+  # feature/** push and pull_request events duplicated every suite on the single
+  # self-hosted runner and could leave stale runs blocking the current head.
   push:
     branches:
       - main
-      - "feature/**"
   pull_request:
     branches:
       - main
