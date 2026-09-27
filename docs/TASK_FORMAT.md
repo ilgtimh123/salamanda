@@ -47,7 +47,7 @@ Preferred tasks define one or more `[[steps]]`.
 id = "rescan"
 argv = ["python", "scripts/rescan.py", "--all", "--resume"]
 cwd = "."
-profile = "training"
+profile = "cpu-any"
 resource_group = "cpu-heavy"
 timeout_minutes = 480
 idempotent = true
@@ -68,18 +68,44 @@ Must be a safe relative directory inside the task worktree.
 
 ### `profile`
 
-References local machine configuration such as PATH/venv/environment/secret env file.
+References trusted runtime configuration. The task contains only the profile name; physical node addresses, secrets and hardware inventory stay in Salamanda configuration.
 
-The task contains only the profile name.
+A profile may be local-only or may declare multi-node placement requirements. Typical production profiles are:
+
+- `default`: existing local Linux execution;
+- `cpu-any`: CPU work may run on any compatible online node, normally preferring the server;
+- `gpu-win`: CUDA work requiring the Windows RTX node;
+- `gpu-win-heavy`: larger VRAM/RAM requirement;
+- `browser-win`: Windows desktop/browser capability.
+
+Example GPU step:
+
+```toml
+[[steps]]
+id = "vision"
+argv = ["python", "scripts/infer.py"]
+profile = "gpu-win-heavy"
+resource_group = "gpu-heavy"
+idempotent = true
+max_attempts = 2
+```
+
+GPT should describe **what the step needs** by choosing a profile, not hard-code an IP address or manually decide which machine is currently free. Salamanda probes node health/capacity and performs placement.
+
+See [MULTINODE.md](MULTINODE.md).
 
 ### `resource_group`
 
-References a configured concurrency class such as:
+References a configured logical concurrency class such as:
 
 - `default`
 - `cpu-heavy`
 - `disk-heavy`
 - `network`
+- `gpu-heavy`
+- `browser`
+
+`resource_group` and node placement solve different problems. The group limits concurrency by workload class; the node scheduler independently checks CPU/RAM/VRAM/GPU-slot/capability admission on the selected physical machine.
 
 ### `idempotent`
 
@@ -94,6 +120,8 @@ If a non-idempotent running step loses all durable execution evidence, Salamanda
 Maximum step execution attempts.
 
 Automatic retry additionally requires `idempotent = true`.
+
+Waiting for a compatible node does **not** consume a step attempt. A powered-off GPU PC or temporarily insufficient VRAM is `WAITING_RESOURCE`, not an execution failure.
 
 ### `success_exit_codes`
 
@@ -189,14 +217,23 @@ expected = 95000
 
 See [EVALUATION.md](EVALUATION.md).
 
-## Failure semantics
+## Failure and scheduling semantics
 
-Unexpected or unsafe conditions should converge to `needs_gpt`.
+Unexpected or unsafe execution conditions should converge to `needs_gpt`. Temporary resource absence should not.
 
-Examples:
+`WAITING_RESOURCE` examples:
+
+- required Windows/GPU node is offline before dispatch;
+- current free RAM is below the profile requirement;
+- current free VRAM/GPU slots are below the requirement;
+- strict data-locality node is temporarily unavailable.
+
+These conditions defer the running plan and leave the step attempt count unchanged.
+
+`needs_gpt` examples:
 
 - unknown runtime profile;
-- executable missing;
+- executable missing on the selected node after execution starts;
 - cwd invalid;
 - dependency not in a terminal acceptable state;
 - non-idempotent execution handle lost;
@@ -241,11 +278,14 @@ If GitHub is unavailable, it retries **publication only**.
 
 It never reruns an already-completed step merely because a Git push failed. If delivery keeps failing, retry cadence is reduced rather than stopping result delivery.
 
-## Large artifacts
+## Large artifacts and data locality
 
-Do not put large datasets, videos, model weights or huge logs in task files or ordinary Git history.
+Do not put large datasets, videos, model weights or huge logs in task files, ordinary Git history, or the multi-node worktree transfer.
 
-Store only references/checksums and keep large artifacts in suitable local/object storage.
+Store only references/checksums and keep large artifacts in suitable node-local/object storage. For multi-GB video/model work, use a profile whose `locality_nodes` points at the machine already holding the data. `strict_locality = true` prevents the scheduler from choosing another compatible host, and `sync_back = false` prevents large output from being copied back through the controller.
+
+The remote worktree bundle and changed-file synchronization are intentionally size-bounded and fail closed when exceeded.
+
 ## Long-job health
 
 A step may declare `health` as an inline TOML table. `type` currently defaults to and only supports `json_file`.
