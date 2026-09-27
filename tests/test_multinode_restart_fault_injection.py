@@ -44,7 +44,10 @@ class MultiNodeRestartFaultInjectionTests(unittest.TestCase):
             nodes=(self.agent_node,),
             remote_poll_seconds=0.1,
             remote_lost_grace_seconds=3,
-            remote_request_timeout_seconds=1,
+            # Health detection can legitimately include an nvidia-smi probe on
+            # a GPU-capable runner. The fault being injected is the deliberate
+            # agent restart below, not an artificially tiny health timeout.
+            remote_request_timeout_seconds=5,
             max_bundle_bytes=4 * 1024 * 1024,
             max_sync_bytes=4 * 1024 * 1024,
         )
@@ -77,7 +80,7 @@ class MultiNodeRestartFaultInjectionTests(unittest.TestCase):
         return server, thread
 
     @staticmethod
-    def _wait_for(predicate, timeout=5.0, interval=0.05):
+    def _wait_for(predicate, timeout=8.0, interval=0.05):
         deadline = time.time() + timeout
         while time.time() < deadline:
             if predicate():
@@ -147,7 +150,7 @@ class MultiNodeRestartFaultInjectionTests(unittest.TestCase):
         controller_thread = threading.Thread(target=run_controller, daemon=True)
         controller_thread.start()
         job_root = self.root / "agent" / "jobs" / job_id
-        self._wait_for(lambda: (job_root / "launch.json").is_file(), timeout=5)
+        self._wait_for(lambda: (job_root / "launch.json").is_file(), timeout=8)
 
         # Kill only the node-agent control-plane listener. The detached remote
         # job runner continues, modeling service restart/network-plane loss.
@@ -160,7 +163,7 @@ class MultiNodeRestartFaultInjectionTests(unittest.TestCase):
 
         # Recreate agent state from the same durable work_root and listen on the
         # exact same endpoint. Controller polling must reconnect within grace.
-        restarted, restarted_thread = self._start_server(port=port)
+        restarted, _ = self._start_server(port=port)
         self.assertEqual(restarted.server_address[1], port)
 
         controller_thread.join(timeout=12)
@@ -213,12 +216,12 @@ class MultiNodeRestartFaultInjectionTests(unittest.TestCase):
         worktree.mkdir()
         log_path = self.root / "host-loss" / "stdout.log"
         with self.assertRaises(ExecutionLost):
-            executor._wait_remote(  # deliberate white-box recovery assertion
-                controller_node,
-                job_id,
-                worktree,
-                log_path,
-                time.time(),
+            executor._poll_remote(  # deliberate white-box recovery assertion
+                node=controller_node,
+                unit_name=job_id,
+                worktree=worktree,
+                log_path=log_path,
+                started_at=time.time(),
             )
 
         # Recovery inspection must not create a second operation/job directory.
