@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import logging
 import os
 
 from .config import default_config_path, load_config
-from .managed_controller_v062 import ManagedController
 from .state import StateDB
 
 
@@ -22,9 +22,17 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("once", help="Scan all repos once and process currently-ready tasks")
     sub.add_parser("scan", help="Scan all repos without waiting for the normal stagger")
     sub.add_parser("status", help="Print state database as JSON")
+    sub.add_parser("nodes", help="Probe configured execution nodes and print capacity as JSON")
     web = sub.add_parser("web", help="Run the local Salamanda dashboard")
     web.add_argument("--host", default=os.environ.get("SALAMANDA_WEB_HOST", "127.0.0.1"))
     web.add_argument("--port", type=int, default=int(os.environ.get("SALAMANDA_WEB_PORT", str(DEFAULT_WEB_PORT))))
+    node = sub.add_parser(
+        "node-agent",
+        help="Run a persistent authenticated execution node (Windows or Linux)",
+    )
+    node.add_argument("--node-id", required=True, help="Configured [[nodes]].id to serve")
+    node.add_argument("--host", default=None, help="Override configured listen_host")
+    node.add_argument("--port", type=int, default=None, help="Override configured listen_port")
     return p
 
 
@@ -44,13 +52,46 @@ def main() -> int:
             db.close()
         return 0
 
+    if args.command == "nodes":
+        from .multinode import NodeScheduler
+
+        scheduler = NodeScheduler(cfg.execution)
+        payload = []
+        for node in cfg.execution.nodes:
+            health = scheduler.health(node)
+            item = asdict(health)
+            item["configured_enabled"] = node.enabled
+            item["configured_priority"] = node.priority
+            item["endpoint"] = node.endpoint
+            payload.append(item)
+        print(json.dumps({"schema": 1, "nodes": payload}, ensure_ascii=False, indent=2))
+        return 0 if all(item["online"] or not item["configured_enabled"] for item in payload) else 2
+
     if args.command == "web":
         # Policy bootstrap performs a temporary metadata clone. Never download
         # large Git LFS payloads merely to install the Salamanda rule files.
         os.environ.setdefault("GIT_LFS_SKIP_SMUDGE", "1")
         from .webapp_v062 import run_dashboard
+
         run_dashboard(cfg, host=args.host, port=args.port)
         return 0
+
+    if args.command == "node-agent":
+        # Keep the Windows node path independent of Linux-only controller
+        # modules (notably fcntl/systemd controller ownership).
+        from .remote_node import run_node_agent
+
+        run_node_agent(
+            cfg,
+            args.node_id,
+            host=args.host,
+            port=args.port,
+        )
+        return 0
+
+    # Import the controller only for Linux controller commands. This is what
+    # allows the same package/config format to run the Windows node-agent.
+    from .managed_controller_v062 import ManagedController
 
     controller = ManagedController(cfg)
     if args.command == "run":

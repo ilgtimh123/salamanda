@@ -2,9 +2,10 @@
 workspace_root = "~/.local/share/salamanda"
 poll_seconds = 300
 # 0 = automatically spread repositories evenly across the polling period.
-# With 5 repos and poll_seconds=300 this becomes ~60 seconds between repo scans.
 stagger_seconds = 0
-max_parallel_tasks = 2
+# This is controller thread capacity, not a promise to oversubscribe machines.
+# Per-node CPU/RAM/GPU admission is enforced separately.
+max_parallel_tasks = 8
 max_attempts = 3
 retry_backoff_seconds = [300, 600, 900, 1200, 1800]
 scan_tick_seconds = 1.0
@@ -15,32 +16,141 @@ allowed_test_prefixes = [
   "pnpm ", "yarn ", "go test", "cargo test", "make test", "make check"
 ]
 
-# Step-mode tasks are the preferred architecture: GPT writes exact argv,
-# dependencies, retry rules and evidence checks; Salamanda only executes.
 [execution]
+# Local Linux steps keep the durable systemd-user backend. Configured remote
+# nodes are routed through the authenticated Salamanda node-agent protocol.
 backend = "systemd-user"
 poll_seconds = 0.5
 max_log_tail_bytes = 200000
+remote_poll_seconds = 2.0
+remote_lost_grace_seconds = 120
+remote_request_timeout_seconds = 15
+# Code/worktree synchronization is intentionally bounded. Large media/models
+# should remain node-local and be referenced by node-local paths/artifact IDs.
+max_bundle_bytes = 67108864
+max_sync_bytes = 67108864
 
 [execution.resource_groups]
-default = 2
-cpu-heavy = 1
+default = 6
+cpu-heavy = 3
 disk-heavy = 1
-network = 3
+network = 4
+gpu-heavy = 1
+browser = 1
 
-# Runtime profiles are local machine knowledge. Task files reference only the
-# profile name. Put secrets in env_file, never in Git task files.
+# ---------------------------------------------------------------------------
+# Physical execution nodes
+# ---------------------------------------------------------------------------
+# Linux server: 24/7 controller + CPU/background executor. The CPU value is an
+# admission budget, so it can be lower than the machine's hardware thread count.
+[[nodes]]
+id = "server-linux"
+mode = "local"
+os = "linux"
+capabilities = ["cpu", "network", "git", "database", "ffmpeg"]
+cpu_cores = 12
+ram_mb = 32768
+reserve_ram_mb = 5120
+gpu = false
+priority = 20
+
+# Windows workstation: replace WINDOWS_PC_IP with its LAN/VPN address.
+# SALAMANDA_NODE_TOKEN must exist in the environment of BOTH controller and
+# Windows node-agent. Never put the token in this file or Git.
+[[nodes]]
+id = "win-gpu"
+mode = "remote-http"
+endpoint = "http://WINDOWS_PC_IP:8781"
+token_env = "SALAMANDA_NODE_TOKEN"
+os = "windows"
+capabilities = ["cpu", "cuda", "nvenc", "browser", "desktop", "ffmpeg"]
+cpu_cores = 10
+ram_mb = 32768
+reserve_ram_mb = 8192
+gpu = true
+vram_mb = 8192
+gpu_slots = 1
+priority = 10
+work_root = "D:/salamanda-node"
+listen_host = "0.0.0.0"
+listen_port = 8781
+
+# ---------------------------------------------------------------------------
+# Runtime profiles referenced by task steps
+# ---------------------------------------------------------------------------
+# Existing tasks stay local by default for full backward compatibility.
 [profiles.default]
+placement = "local"
 path_prepend = []
 environment = { PYTHONUNBUFFERED = "1" }
 
-# Example:
-# [profiles.telehub]
+# Generic CPU/background work: prefer the Linux server while it has capacity,
+# but spill to another compatible node automatically when useful.
+[profiles.cpu-any]
+placement = "auto"
+node_capabilities = ["cpu"]
+min_cpu_cores = 2
+min_ram_mb = 2048
+prefer_node = "server-linux"
+environment = { PYTHONUNBUFFERED = "1" }
+
+# RTX/CUDA work: Windows only. If the PC is off or VRAM is unavailable the task
+# becomes WAITING_RESOURCE; step attempts are not consumed.
+[profiles.gpu-win]
+placement = "remote"
+node_os = ["windows"]
+node_capabilities = ["cuda"]
+requires_gpu = true
+min_cpu_cores = 4
+min_ram_mb = 8192
+min_vram_mb = 4096
+gpu_slots = 1
+prefer_node = "win-gpu"
+environment = { PYTHONUNBUFFERED = "1" }
+
+# Heavier vision/video inference profile for the 8 GB RTX 2080.
+[profiles.gpu-win-heavy]
+placement = "remote"
+node_os = ["windows"]
+node_capabilities = ["cuda"]
+requires_gpu = true
+min_cpu_cores = 6
+min_ram_mb = 12288
+min_vram_mb = 6144
+gpu_slots = 1
+prefer_node = "win-gpu"
+environment = { PYTHONUNBUFFERED = "1" }
+
+# Browser/manual-profile automation must stay on the Windows desktop node.
+[profiles.browser-win]
+placement = "remote"
+node_os = ["windows"]
+node_capabilities = ["browser", "desktop"]
+min_cpu_cores = 2
+min_ram_mb = 4096
+prefer_node = "win-gpu"
+environment = { PYTHONUNBUFFERED = "1" }
+
+# Example of node-local large data. A profile may prefer/require the node that
+# already stores hundreds of GB of video instead of copying it through Git.
+# [profiles.video-local-win]
+# placement = "remote"
+# node_os = ["windows"]
+# node_capabilities = ["ffmpeg"]
+# locality_nodes = ["win-gpu"]
+# strict_locality = true
+# min_ram_mb = 4096
+# prefer_node = "win-gpu"
+# sync_back = false
+
+# Local secrets for local-only profiles may still use env_file, never Git task
+# files. Remote node secrets belong in the Windows node-agent environment.
+# [profiles.telehub-local]
+# placement = "local"
 # path_prepend = ["/srv/telehub/.venv/bin"]
 # environment = { PYTHONUNBUFFERED = "1" }
 # env_file = "~/.config/salamanda/secrets/telehub.env"
 
-# Legacy agent-mode tasks remain supported during migration only.
 [agent]
 command = ["python3", "-m", "salamanda.local_agent"]
 timeout_minutes = 60
