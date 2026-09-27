@@ -19,6 +19,32 @@ const STOP_SELECTORS = [
   "button[aria-label*='Dừng']"
 ];
 
+const CHALLENGE_SELECTORS = [
+  "iframe[src*='captcha']",
+  "iframe[src*='challenge']",
+  "[data-testid*='captcha']",
+  "[id*='captcha']",
+  "[class*='captcha']"
+];
+
+const CONVERSATION_LIMIT_PATTERNS = [
+  "maximum length for this conversation",
+  "conversation has reached its maximum length",
+  "this conversation is too long",
+  "start a new chat to continue",
+  "cuộc trò chuyện này đã đạt độ dài tối đa",
+  "cuộc trò chuyện đã quá dài",
+  "bắt đầu cuộc trò chuyện mới"
+];
+
+const HUMAN_CHALLENGE_PATTERNS = [
+  "verify you are human",
+  "verify that you are human",
+  "checking your browser",
+  "xác minh bạn là con người",
+  "xác minh rằng bạn là con người"
+];
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -46,6 +72,38 @@ function findSendButton() {
 
 function isGenerating() {
   return Boolean(firstVisible(STOP_SELECTORS));
+}
+
+function visiblePageText() {
+  return (document.body?.innerText || document.body?.textContent || "").slice(0, 80_000).toLowerCase();
+}
+
+function isAuthGate() {
+  const url = location.href.toLowerCase();
+  if (/\/(auth|login|signup)(?:[/?#]|$)/.test(url)) return true;
+  const candidates = [...document.querySelectorAll("a, button")].slice(0, 200);
+  return candidates.some((node) => {
+    const text = (node.textContent || "").trim().toLowerCase();
+    return ["log in", "login", "sign in", "đăng nhập"].includes(text);
+  });
+}
+
+function isHumanChallenge() {
+  if (document.querySelector(CHALLENGE_SELECTORS.join(","))) return true;
+  const text = visiblePageText();
+  return HUMAN_CHALLENGE_PATTERNS.some((pattern) => text.includes(pattern));
+}
+
+function isConversationLimit() {
+  const text = visiblePageText();
+  return CONVERSATION_LIMIT_PATTERNS.some((pattern) => text.includes(pattern));
+}
+
+function pageGateReason() {
+  if (isHumanChallenge()) return "captcha_required";
+  if (isAuthGate()) return "auth_required";
+  if (isConversationLimit()) return "conversation_limit";
+  return null;
 }
 
 function composerText(composer) {
@@ -160,7 +218,12 @@ async function submitPrompt(prompt, nonce) {
 
   const composer = findComposer();
   if (!composer) {
-    return { ok: false, reason: "composer_missing", conversationUrl: location.href };
+    return {
+      ok: false,
+      reason: pageGateReason() || "composer_missing",
+      conversationUrl: location.href,
+      title: document.title
+    };
   }
 
   if (composerText(composer).trim()) {
@@ -242,6 +305,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: true,
         generating: isGenerating(),
         composerPresent: Boolean(findComposer()),
+        pageGateReason: pageGateReason(),
         nonceSeen: nonceSeen(message.nonce),
         responseAfterNonce: responseAfterNonce(message.nonce),
         conversationUrl: location.href,
