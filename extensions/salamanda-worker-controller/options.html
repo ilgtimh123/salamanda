@@ -3,28 +3,28 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Salamanda Worker Controller</title>
+  <title>Salamanda Guard Controller</title>
   <link rel="stylesheet" href="ui.css" />
 </head>
 <body class="options-body">
-  <h1>Salamanda Worker Controller</h1>
-  <p>10 worker có lịch độc lập. Mỗi worker dùng alarm riêng, tab riêng và trạng thái riêng.</p>
+  <h1>Salamanda Guard Controller</h1>
+  <p>10 guard tab chỉ có nhiệm vụ đánh thức ChatGPT. Guard không phải Factory worker và không phải executor; Core + Dispatch giữ authority, Salamanda thực thi máy.</p>
   <div id="timezone" class="small muted"></div>
   <div class="toolbar">
-    <button id="open-all" class="primary">Mở tab cho worker chưa bind</button>
+    <button id="open-all" class="primary">Mở tab cho guard chưa bind</button>
     <button id="refresh">Tải lại trạng thái</button>
   </div>
   <div id="flash"></div>
   <table>
     <thead>
       <tr>
-        <th>Worker</th>
+        <th>Guard → Factory worker</th>
         <th>Bật</th>
         <th>Mốc</th>
         <th>Chu kỳ (phút)</th>
         <th>Auto rollover</th>
-        <th>Tab</th>
-        <th>Runtime</th>
+        <th>ChatGPT tab</th>
+        <th>Wake runtime</th>
         <th>Lần tới</th>
         <th>Điều khiển</th>
       </tr>
