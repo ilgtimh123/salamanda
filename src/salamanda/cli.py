@@ -23,6 +23,27 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("scan", help="Scan all repos without waiting for the normal stagger")
     sub.add_parser("status", help="Print state database as JSON")
     sub.add_parser("nodes", help="Probe configured execution nodes and print capacity as JSON")
+    acceptance = sub.add_parser(
+        "nodes-acceptance",
+        help="Run end-to-end execution acceptance against configured nodes",
+    )
+    acceptance.add_argument(
+        "--node-id",
+        action="append",
+        default=None,
+        help="Only test this configured node id (repeatable)",
+    )
+    acceptance.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=30,
+        help="Per acceptance job timeout",
+    )
+    acceptance.add_argument(
+        "--skip-gpu-command",
+        action="store_true",
+        help="Skip the nvidia-smi execution check on configured GPU nodes",
+    )
     web = sub.add_parser("web", help="Run the local Salamanda dashboard")
     web.add_argument("--host", default=os.environ.get("SALAMANDA_WEB_HOST", "127.0.0.1"))
     web.add_argument("--port", type=int, default=int(os.environ.get("SALAMANDA_WEB_PORT", str(DEFAULT_WEB_PORT))))
@@ -66,6 +87,18 @@ def main() -> int:
             payload.append(item)
         print(json.dumps({"schema": 1, "nodes": payload}, ensure_ascii=False, indent=2))
         return 0 if all(item["online"] or not item["configured_enabled"] for item in payload) else 2
+
+    if args.command == "nodes-acceptance":
+        from .multinode_acceptance import run_acceptance
+
+        report = run_acceptance(
+            cfg.execution,
+            node_ids=args.node_id,
+            timeout_seconds=max(1, int(args.timeout_seconds)),
+            verify_gpu_command=not args.skip_gpu_command,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ready"] else 2
 
     if args.command == "web":
         # Policy bootstrap performs a temporary metadata clone. Never download
