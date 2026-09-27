@@ -8,6 +8,9 @@ Type=simple
 WorkingDirectory=CHANGE_ME_PROJECT_DIR
 Environment=PYTHONUNBUFFERED=1
 Environment=SALAMANDA_CONFIG=CHANGE_ME_CONFIG
+# Optional 0600 secret file installed outside the repository. This keeps
+# SALAMANDA_NODE_TOKEN available after logout/reboot without committing it.
+EnvironmentFile=-CHANGE_ME_ENV_FILE
 ExecStart=CHANGE_ME_VENV/bin/salamanda run
 Restart=on-failure
 RestartSec=10
