@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Salamanda Worker Controller",
-  "version": "0.1.0",
-  "description": "Runs independent scheduled wake-ups for persistent ChatGPT worker tabs.",
+  "name": "Salamanda Guard Controller",
+  "version": "0.2.0",
+  "description": "Runs ten independent ChatGPT wake guards; Factory authority and execution remain in Core/Dispatch/Salamanda.",
   "permissions": ["alarms", "storage", "tabs", "scripting"],
   "host_permissions": [
     "https://chatgpt.com/*",
     "https://chat.openai.com/*"
   ],
   "background": {
-    "service_worker": "service_worker.js",
+    "service_worker": "guard_service_worker.js",
     "type": "module"
   },
   "content_scripts": [
@@ -20,7 +20,7 @@
     }
   ],
   "action": {
-    "default_title": "Salamanda Workers",
+    "default_title": "Salamanda Guards",
     "default_popup": "launcher.html"
   },
   "options_page": "options.html"
