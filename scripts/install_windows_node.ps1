@@ -3,7 +3,9 @@ param(
     [string]$NodeId = "win-gpu",
     [string]$Python = "python",
     [string]$TaskName = "Salamanda Node Agent",
-    [switch]$OpenLocalSubnetFirewall
+    [switch]$OpenLocalSubnetFirewall,
+    [switch]$SkipAcceptance,
+    [int]$AcceptanceTimeoutSeconds = 45
 )
 
 $ErrorActionPreference = "Stop"
@@ -84,3 +86,14 @@ Write-Host "Node: $NodeId"
 Write-Host "Config: $ConfigPath"
 Write-Host "Python: $VenvPython"
 Write-Host "The task runs the local node-agent only; it does not call ChatGPT or consume model quota."
+
+if (-not $SkipAcceptance) {
+    Write-Host "Running end-to-end Salamanda node acceptance..."
+    & $VenvPython -m salamanda --config $ConfigPath nodes-acceptance --node-id $NodeId --timeout-seconds $AcceptanceTimeoutSeconds
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows node-agent was installed but failed end-to-end acceptance. Check endpoint/firewall/token/GPU driver before production use."
+    }
+    Write-Host "Acceptance PASS: remote spawn, sync-back and configured GPU probe are operational."
+} else {
+    Write-Warning "Acceptance was skipped. Run 'salamanda --config config.toml nodes-acceptance --node-id $NodeId' before production use."
+}
