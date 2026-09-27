@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("once", help="Scan all repos once and process currently-ready tasks")
     sub.add_parser("scan", help="Scan all repos without waiting for the normal stagger")
     sub.add_parser("status", help="Print state database as JSON")
+    sub.add_parser("nodes", help="Probe configured execution nodes and print capacity as JSON")
     web = sub.add_parser("web", help="Run the local Salamanda dashboard")
     web.add_argument("--host", default=os.environ.get("SALAMANDA_WEB_HOST", "127.0.0.1"))
     web.add_argument("--port", type=int, default=int(os.environ.get("SALAMANDA_WEB_PORT", str(DEFAULT_WEB_PORT))))
@@ -50,6 +52,21 @@ def main() -> int:
         finally:
             db.close()
         return 0
+
+    if args.command == "nodes":
+        from .multinode import NodeScheduler
+
+        scheduler = NodeScheduler(cfg.execution)
+        payload = []
+        for node in cfg.execution.nodes:
+            health = scheduler.health(node)
+            item = asdict(health)
+            item["configured_enabled"] = node.enabled
+            item["configured_priority"] = node.priority
+            item["endpoint"] = node.endpoint
+            payload.append(item)
+        print(json.dumps({"schema": 1, "nodes": payload}, ensure_ascii=False, indent=2))
+        return 0 if all(item["online"] or not item["configured_enabled"] for item in payload) else 2
 
     if args.command == "web":
         # Policy bootstrap performs a temporary metadata clone. Never download
