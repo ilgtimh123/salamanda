@@ -48,7 +48,7 @@ async function render() {
   await loadChatTabs();
   const response = await call({ type: "SALAMANDA_GET_CONTROLLER_STATE" });
   if (!response?.ok) {
-    flash(response?.detail || response?.reason || "Không đọc được trạng thái controller", "error");
+    flash(response?.detail || response?.reason || "Không đọc được trạng thái guard controller", "error");
     return;
   }
 
@@ -56,27 +56,30 @@ async function render() {
   const tzOk = state.detected_timezone === state.expected_timezone;
   $("#timezone").innerHTML = `Timezone: <span class="mono">${esc(state.detected_timezone)}</span> · expected <span class="mono">${esc(state.expected_timezone)}</span>${tzOk ? "" : " · ⚠ lệch timezone"}`;
 
-  $("#workers").innerHTML = state.workers.map((worker) => `
-    <tr data-worker="${esc(worker.worker_id)}">
-      <td><strong>${esc(worker.worker_id)}</strong></td>
-      <td><input class="enabled" type="checkbox" ${worker.enabled ? "checked" : ""}></td>
-      <td><input class="anchor" type="time" value="${esc(worker.anchor_time)}"></td>
-      <td><input class="interval" type="number" min="1" step="1" value="${esc(worker.interval_minutes)}" style="width:88px"></td>
-      <td><input class="rollover" type="checkbox" ${worker.auto_rollover ? "checked" : ""}></td>
+  $("#workers").innerHTML = state.workers.map((guard) => `
+    <tr data-worker="${esc(guard.worker_id)}">
       <td>
-        <select class="tab-picker" style="max-width:260px">${tabOptions(worker.tab_id)}</select>
-        ${worker.conversation_url ? `<div><a href="${esc(worker.conversation_url)}" target="_blank" rel="noreferrer">mở chat đang bind</a></div>` : `<div class="muted">chưa bind</div>`}
+        <strong>${esc(guard.worker_id)}</strong>
+        <div class="small">→ ${esc(guard.factory_worker_id)} · ${esc(guard.guard_role)}</div>
+      </td>
+      <td><input class="enabled" type="checkbox" ${guard.enabled ? "checked" : ""}></td>
+      <td><input class="anchor" type="time" value="${esc(guard.anchor_time)}"></td>
+      <td><input class="interval" type="number" min="1" step="1" value="${esc(guard.interval_minutes)}" style="width:88px"></td>
+      <td><input class="rollover" type="checkbox" ${guard.auto_rollover ? "checked" : ""}></td>
+      <td>
+        <select class="tab-picker" style="max-width:260px">${tabOptions(guard.tab_id)}</select>
+        ${guard.conversation_url ? `<div><a href="${esc(guard.conversation_url)}" target="_blank" rel="noreferrer">mở guard chat đang bind</a></div>` : `<div class="muted">chưa bind</div>`}
       </td>
       <td>
-        <span class="status">${esc(worker.runtime_state)}</span>
-        ${worker.last_error ? `<div class="small error">${esc(worker.last_error)}</div>` : ""}
+        <span class="status">${esc(guard.runtime_state)}</span>
+        ${guard.last_error ? `<div class="small error">${esc(guard.last_error)}</div>` : ""}
       </td>
-      <td>${fmt(worker.next_run_at)}</td>
+      <td>${fmt(guard.next_run_at)}</td>
       <td>
         <div class="toolbar">
           <button data-action="save">Lưu</button>
           <button data-action="bind">Bind</button>
-          <button data-action="run">Run now</button>
+          <button data-action="run">Wake now</button>
           <button data-action="replace">Chat mới</button>
         </div>
       </td>
@@ -100,7 +103,7 @@ $("#workers").addEventListener("click", async (event) => {
         auto_rollover: row.querySelector(".rollover").checked
       };
       const result = await call({ type: "SALAMANDA_UPDATE_WORKER", workerId, patch });
-      flash(result?.ok ? `${workerId}: đã lưu lịch.` : `${workerId}: ${result?.reason || "lỗi lưu"}`, result?.ok ? "success" : "error");
+      flash(result?.ok ? `${workerId}: đã lưu lịch guard.` : `${workerId}: ${result?.reason || "lỗi lưu"}`, result?.ok ? "success" : "error");
     } else if (action === "bind") {
       const tabId = Number(row.querySelector(".tab-picker").value);
       if (!Number.isInteger(tabId) || tabId <= 0) {
@@ -111,10 +114,10 @@ $("#workers").addEventListener("click", async (event) => {
       }
     } else if (action === "run") {
       const result = await call({ type: "SALAMANDA_RUN_NOW", workerId });
-      flash(result?.ok ? `${workerId}: đã dispatch thủ công.` : `${workerId}: ${result?.reason || "dispatch lỗi"}`, result?.ok ? "success" : "error");
+      flash(result?.ok ? `${workerId}: đã gửi wake trigger.` : `${workerId}: ${result?.reason || "wake lỗi"}`, result?.ok ? "success" : "error");
     } else if (action === "replace") {
       const result = await call({ type: "SALAMANDA_REPLACE_TAB", workerId });
-      flash(result?.ok ? `${workerId}: đã tạo ChatGPT tab mới.` : `${workerId}: ${result?.reason || "không tạo được tab"}`, result?.ok ? "success" : "error");
+      flash(result?.ok ? `${workerId}: đã tạo guard chat mới.` : `${workerId}: ${result?.reason || "không tạo được tab"}`, result?.ok ? "success" : "error");
     }
     await render();
   } catch (error) {
@@ -129,7 +132,7 @@ $("#open-all").addEventListener("click", async () => {
   button.disabled = true;
   try {
     const result = await call({ type: "SALAMANDA_OPEN_ALL_UNBOUND" });
-    flash(result?.ok ? `Đã mở ${result.opened.length} tab worker còn thiếu.` : result?.reason || "Không mở được tab", result?.ok ? "success" : "error");
+    flash(result?.ok ? `Đã mở ${result.opened.length} guard tab còn thiếu.` : result?.reason || "Không mở được tab", result?.ok ? "success" : "error");
     await render();
   } finally {
     button.disabled = false;
