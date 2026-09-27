@@ -7,7 +7,6 @@ import logging
 import os
 
 from .config import default_config_path, load_config
-from .managed_controller_v062 import ManagedController
 from .state import StateDB
 
 
@@ -78,6 +77,8 @@ def main() -> int:
         return 0
 
     if args.command == "node-agent":
+        # Keep the Windows node path independent of Linux-only controller
+        # modules (notably fcntl/systemd controller ownership).
         from .remote_node import run_node_agent
 
         run_node_agent(
@@ -87,6 +88,10 @@ def main() -> int:
             port=args.port,
         )
         return 0
+
+    # Import the controller only for Linux controller commands. This is what
+    # allows the same package/config format to run the Windows node-agent.
+    from .managed_controller_v062 import ManagedController
 
     controller = ManagedController(cfg)
     if args.command == "run":
