@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+import os
 
 
 class _PreflightLocalProxy:
@@ -95,13 +97,67 @@ def install() -> None:
     executor_module.preflight_step = preflight_step
     executor_module.build_executor = build_executor
 
+    # Correct live-capacity accounting before any node scheduler/agent imports
+    # copy the helper. Actual free RAM/VRAM already reflects allocations made by
+    # running jobs, while reservations protect capacity that may not have been
+    # physically committed yet. Use the minimum of those two headrooms instead
+    # of subtracting reservations from live free memory a second time.
+    from . import multinode as multinode_module
+
+    def detect_local_health(node, reservations=None):
+        total_ram, free_ram = multinode_module._memory_info_mb()
+        gpu_detected, total_vram, free_vram = multinode_module._nvidia_memory_mb()
+        reservations = reservations or {}
+        cpu_reserved = sum(int(item.get("cpu", 0)) for item in reservations.values())
+        ram_reserved = sum(int(item.get("ram", 0)) for item in reservations.values())
+        vram_reserved = sum(int(item.get("vram", 0)) for item in reservations.values())
+        gpu_slots_reserved = sum(int(item.get("gpu_slots", 0)) for item in reservations.values())
+
+        cpu_total = node.cpu_cores or (os.cpu_count() or 1)
+        ram_total = node.ram_mb or total_ram
+        configured_ram_headroom = max(0, ram_total - node.reserve_ram_mb - ram_reserved)
+        live_ram_headroom = max(0, (free_ram or ram_total) - node.reserve_ram_mb)
+        ram_available = min(configured_ram_headroom, live_ram_headroom)
+
+        gpu = bool(node.gpu or gpu_detected)
+        vram_total = node.vram_mb or total_vram
+        configured_vram_headroom = max(0, vram_total - vram_reserved)
+        live_vram_headroom = max(0, free_vram if gpu_detected else vram_total)
+        vram_available = min(configured_vram_headroom, live_vram_headroom) if gpu else 0
+        gpu_slots = node.gpu_slots if node.gpu_slots > 0 else (1 if gpu else 0)
+
+        actual_os = multinode_module._normal_os()
+        expected_os = multinode_module._normal_os(node.os) if node.os else actual_os
+        os_matches = actual_os == expected_os
+        return multinode_module.NodeHealth(
+            node_id=node.id,
+            mode=node.mode,
+            online=os_matches,
+            os=actual_os,
+            capabilities=tuple(sorted(set(node.capabilities))),
+            cpu_cores=cpu_total,
+            available_cpu_cores=max(0, cpu_total - cpu_reserved),
+            ram_mb=ram_total,
+            available_ram_mb=ram_available,
+            gpu=gpu,
+            vram_mb=vram_total,
+            available_vram_mb=vram_available,
+            gpu_slots=gpu_slots,
+            available_gpu_slots=max(0, gpu_slots - gpu_slots_reserved),
+            active_jobs=len(reservations),
+            observed_at=multinode_module.time.time(),
+            detail=None if os_matches else f"configured os={expected_os} but runtime os={actual_os}",
+        )
+
+    multinode_module.detect_local_health = detect_local_health
+
     # plan_worker imports these symbols by value. Import it only after executor
     # hooks are active, then wrap execution at the task boundary so an offline
     # Windows/GPU node never burns a step attempt or becomes NEEDS_GPT merely
     # because hardware is unavailable.
     from . import plan_worker as plan_worker_module
-    from .multinode import NodeScheduler
 
+    NodeScheduler = multinode_module.NodeScheduler
     original_execute_plan_task = plan_worker_module.execute_plan_task
 
     def execute_plan_task(
