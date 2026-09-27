@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
+import subprocess
 import unittest
 
 
@@ -17,6 +19,20 @@ class MultiNodeInstallSurfaceTests(unittest.TestCase):
         self.assertIn("CHANGE_ME_ENV_FILE", unit)
         self.assertIn("EnvironmentFile=-CHANGE_ME_ENV_FILE", unit)
         self.assertNotIn("SALAMANDA_NODE_TOKEN=", unit)
+
+    def test_linux_installer_has_valid_bash_syntax(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash is unavailable")
+        proc = subprocess.run(
+            [bash, "-n", str(ROOT / "scripts" / "install_systemd.sh")],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout)
 
     def test_windows_installer_runs_end_to_end_acceptance_by_default(self):
         installer = (ROOT / "scripts" / "install_windows_node.ps1").read_text(encoding="utf-8")
