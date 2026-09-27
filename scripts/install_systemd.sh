@@ -54,6 +54,11 @@ for var_name in "${TOKEN_VARS[@]}"; do
       echo "ERROR: $var_name contains a newline and cannot be stored safely" >&2
       exit 1
     fi
+    if [[ ! "$value" =~ ^[-A-Za-z0-9._~+/=]{24,}$ ]]; then
+      echo "ERROR: $var_name must be at least 24 characters and use only token-safe characters" >&2
+      echo "Recommended: openssl rand -hex 32" >&2
+      exit 1
+    fi
     tmp="$(mktemp)"
     grep -v "^${var_name}=" "$ENV_FILE" > "$tmp" || true
     printf '%s=%s\n' "$var_name" "$value" >> "$tmp"
