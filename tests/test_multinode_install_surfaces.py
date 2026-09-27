@@ -36,11 +36,20 @@ class MultiNodeInstallSurfaceTests(unittest.TestCase):
 
     def test_windows_installer_runs_end_to_end_acceptance_by_default(self):
         installer = (ROOT / "scripts" / "install_windows_node.ps1").read_text(encoding="utf-8")
+        runner = (ROOT / "scripts" / "run_windows_node.ps1").read_text(encoding="utf-8")
         self.assertIn("nodes-acceptance", installer)
         self.assertIn("Acceptance PASS", installer)
         self.assertIn("SkipAcceptance", installer)
+        self.assertIn("token_env", installer)
+        self.assertIn('SetEnvironmentVariable($TokenEnvName, $NodeToken, "User")', installer)
+        self.assertIn("run_windows_node.ps1", installer)
+        self.assertIn('GetEnvironmentVariable($TokenEnvName, "User")', runner)
+        self.assertIn('SetEnvironmentVariable($TokenEnvName, $Token, "Process")', runner)
+        self.assertNotIn("SALAMANDA_NODE_TOKEN is not set", installer)
         self.assertNotIn("api.openai.com", installer.lower())
         self.assertNotIn("chatgpt.com", installer.lower())
+        self.assertNotIn("api.openai.com", runner.lower())
+        self.assertNotIn("chatgpt.com", runner.lower())
 
 
 if __name__ == "__main__":
