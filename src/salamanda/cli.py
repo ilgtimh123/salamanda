@@ -25,6 +25,13 @@ def _parser() -> argparse.ArgumentParser:
     web = sub.add_parser("web", help="Run the local Salamanda dashboard")
     web.add_argument("--host", default=os.environ.get("SALAMANDA_WEB_HOST", "127.0.0.1"))
     web.add_argument("--port", type=int, default=int(os.environ.get("SALAMANDA_WEB_PORT", str(DEFAULT_WEB_PORT))))
+    node = sub.add_parser(
+        "node-agent",
+        help="Run a persistent authenticated execution node (Windows or Linux)",
+    )
+    node.add_argument("--node-id", required=True, help="Configured [[nodes]].id to serve")
+    node.add_argument("--host", default=None, help="Override configured listen_host")
+    node.add_argument("--port", type=int, default=None, help="Override configured listen_port")
     return p
 
 
@@ -49,7 +56,19 @@ def main() -> int:
         # large Git LFS payloads merely to install the Salamanda rule files.
         os.environ.setdefault("GIT_LFS_SKIP_SMUDGE", "1")
         from .webapp_v062 import run_dashboard
+
         run_dashboard(cfg, host=args.host, port=args.port)
+        return 0
+
+    if args.command == "node-agent":
+        from .remote_node import run_node_agent
+
+        run_node_agent(
+            cfg,
+            args.node_id,
+            host=args.host,
+            port=args.port,
+        )
         return 0
 
     controller = ManagedController(cfg)
