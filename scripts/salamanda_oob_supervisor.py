@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
 import datetime as dt
 import hashlib
@@ -422,6 +423,7 @@ def publish_result(cfg: SupervisorConfig, repo_dir: Path, command: Command, payl
     worktrees = cfg.work_root / "result-worktrees"
     worktrees.mkdir(parents=True, exist_ok=True)
     worktree = Path(tempfile.mkdtemp(prefix=f"{command.operation_id}-", dir=str(worktrees)))
+    shutil.rmtree(worktree)
     try:
         _git(cfg, ["worktree", "add", "--detach", str(worktree), f"origin/{cfg.dispatch_branch}"], cwd=repo_dir)
         _git(cfg, ["checkout", "-b", branch], cwd=worktree)
@@ -550,7 +552,9 @@ def process_command_file(cfg: SupervisorConfig, repo_dir: Path, command_file: Pa
     try:
         execution = execute_command(command, cfg)
         steps = execution.get("steps", [])
-        if any(step.get("timed_out") for step in steps if isinstance(step, dict)):
+        if not steps:
+            status = "ERROR"
+        elif any(step.get("timed_out") for step in steps if isinstance(step, dict)):
             status = "TIMEOUT"
         elif all(step.get("returncode") == 0 for step in steps if isinstance(step, dict)):
             status = "PASS"
@@ -584,16 +588,46 @@ def scan_once(cfg: SupervisorConfig) -> int:
     return processed
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        process_query_limited_information = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def acquire_singleton(work_root: Path):
     lock = work_root / "supervisor.lock"
     work_root.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise OOBError(f"another OOB supervisor instance appears active: {lock}")
-    os.write(fd, f"{os.getpid()}\n".encode())
-    os.close(fd)
-    return lock
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, f"{os.getpid()}\n".encode())
+            os.close(fd)
+            return lock
+        except FileExistsError:
+            try:
+                existing_pid = int(lock.read_text(encoding="utf-8").strip())
+            except Exception:
+                existing_pid = -1
+            if _pid_alive(existing_pid):
+                raise OOBError(f"another OOB supervisor instance appears active: pid={existing_pid}")
+            try:
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+    raise OOBError(f"could not acquire OOB supervisor lock: {lock}")
 
 
 def _parser() -> argparse.ArgumentParser:
