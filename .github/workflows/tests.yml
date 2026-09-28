@@ -17,7 +17,7 @@ on:
 
 jobs:
   test:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
       - name: Checkout
