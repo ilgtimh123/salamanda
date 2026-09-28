@@ -45,8 +45,8 @@ const HUMAN_CHALLENGE_PATTERNS = [
   "xác minh rằng bạn là con người"
 ];
 
-// These selectors are taken from the currently observed ChatGPT DOM. Keep
-// older fallbacks because ChatGPT deploys multiple DOM variants.
+// These selectors are grounded in the page source captured from the current
+// ChatGPT UI. Keep older fallbacks because ChatGPT deploys multiple variants.
 const TURN_ROOT_SELECTORS = [
   "[data-turn-key]",
   "[data-content-search-turn-key]",
@@ -61,6 +61,12 @@ const USER_MESSAGE_SELECTORS = [
   "[data-message-author-role='user']"
 ];
 
+const ASSISTANT_UNIT_SELECTORS = [
+  "[data-content-search-unit-key$=':assistant']",
+  "[data-chatgpt-search-unit-key$=':assistant']",
+  "[data-message-author-role='assistant']"
+];
+
 const ASSISTANT_CONTENT_SELECTORS = [
   "[data-markdown-text-style='assistant-message']",
   "[data-message-author-role='assistant']",
@@ -68,6 +74,18 @@ const ASSISTANT_CONTENT_SELECTORS = [
   ".markdown",
   "[class*='markdown']"
 ];
+
+// In the captured completed response the assistant unit exposes stable action
+// controls such as Copy / Rate response / Read aloud / Regenerate response.
+// These controls are stronger completion evidence than arbitrary page text.
+const ASSISTANT_COMPLETE_ACTION_SELECTORS = [
+  "button[aria-label='Copy']",
+  "button[aria-label='Rate response']",
+  "button[aria-label='Read aloud']",
+  "button[aria-label='Regenerate response']"
+];
+
+const DETECTOR_VERSION = "observed-turn-dom-v2";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -187,13 +205,42 @@ function promptTurnForNonce(nonce) {
   return closestTurnRoot(findNonceTextNode(nonce));
 }
 
-function turnHasAssistantContent(turnRoot) {
-  if (!turnRoot) return false;
-  for (const selector of ASSISTANT_CONTENT_SELECTORS) {
-    const matches = [...turnRoot.querySelectorAll(selector)];
-    if (matches.some((node) => (node.textContent || "").trim().length > 0)) return true;
+function firstDescendantMatching(root, selectors) {
+  if (!root) return null;
+  for (const selector of selectors) {
+    const node = root.querySelector(selector);
+    if (node) return node;
   }
-  return false;
+  return null;
+}
+
+function assistantUnitInTurn(turnRoot) {
+  return firstDescendantMatching(turnRoot, ASSISTANT_UNIT_SELECTORS);
+}
+
+function assistantContentIn(root) {
+  if (!root) return null;
+  for (const selector of ASSISTANT_CONTENT_SELECTORS) {
+    const matches = [...root.querySelectorAll(selector)];
+    const content = matches.find((node) => (node.textContent || "").trim().length > 0);
+    if (content) return content;
+  }
+  return null;
+}
+
+function turnHasAssistantContent(turnRoot) {
+  return Boolean(assistantContentIn(turnRoot));
+}
+
+function assistantUnitHasCompletionAction(unit) {
+  return Boolean(firstDescendantMatching(unit, ASSISTANT_COMPLETE_ACTION_SELECTORS));
+}
+
+function turnHasCompletedAssistantResponse(turnRoot) {
+  if (!turnRoot) return false;
+  const unit = assistantUnitInTurn(turnRoot);
+  if (!unit) return false;
+  return Boolean(assistantContentIn(unit) && assistantUnitHasCompletionAction(unit));
 }
 
 function comesAfter(referenceNode, candidateNode) {
@@ -202,19 +249,23 @@ function comesAfter(referenceNode, candidateNode) {
 }
 
 function assistantEvidenceAfterNonce(nonce) {
-  // Preferred path for the current ChatGPT DOM: the user prompt and all
-  // assistant activity/content for that request share one data-turn-key root.
+  // Current ChatGPT DOM: the nonce-bearing user message and its assistant
+  // response share one data-turn-key root. Require completed-response controls
+  // when that structure is available so arbitrary text cannot close a dispatch.
   const turnRoot = promptTurnForNonce(nonce);
-  if (turnRoot && turnHasAssistantContent(turnRoot)) return true;
+  if (turnRoot && turnHasCompletedAssistantResponse(turnRoot)) return true;
 
-  // Compatibility fallback for older DOM variants where user/assistant are
-  // separate sibling containers.
+  // Compatibility path: some variants expose assistant content in the same
+  // turn but do not expose the current assistant-unit action controls.
+  if (turnRoot && turnHasAssistantContent(turnRoot) && !isGenerating()) return true;
+
+  // Older DOM variants render user/assistant as separate sibling containers.
   const nonceNode = findNonceTextNode(nonce);
   if (!nonceNode) return false;
   for (const selector of ASSISTANT_CONTENT_SELECTORS) {
     for (const candidate of document.querySelectorAll(selector)) {
       const text = (candidate.textContent || "").trim();
-      if (text && comesAfter(nonceNode, candidate)) return true;
+      if (text && comesAfter(nonceNode, candidate) && !isGenerating()) return true;
     }
   }
   return false;
@@ -241,11 +292,24 @@ function responseAfterNonce(nonce) {
     const explicitResponse = turns
       .slice(nonceIndex + 1)
       .some((turn) => turn.role === "assistant" && turn.text.length > 0);
-    if (explicitResponse) return true;
+    if (explicitResponse && !isGenerating()) return true;
   }
 
-  // Current DOM path, grounded in the observed page source.
   return assistantEvidenceAfterNonce(nonce);
+}
+
+function detectorEvidence(nonce) {
+  const user = userMessageForNonce(nonce);
+  const turnRoot = promptTurnForNonce(nonce);
+  const assistantUnit = assistantUnitInTurn(turnRoot);
+  return {
+    detectorVersion: DETECTOR_VERSION,
+    userMessageMatched: Boolean(user),
+    turnRootMatched: Boolean(turnRoot),
+    assistantUnitMatched: Boolean(assistantUnit),
+    assistantContentMatched: Boolean(assistantContentIn(assistantUnit || turnRoot)),
+    assistantCompletionActionMatched: Boolean(assistantUnit && assistantUnitHasCompletionAction(assistantUnit))
+  };
 }
 
 function clearComposer(composer) {
@@ -411,6 +475,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         pageGateReason: pageGateReason(),
         nonceSeen: nonceSeen(message.nonce),
         responseAfterNonce: responseAfterNonce(message.nonce),
+        evidence: detectorEvidence(message.nonce),
         conversationUrl: location.href,
         title: document.title
       });
