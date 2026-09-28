@@ -12,3 +12,12 @@ from .executor_hooks import install as _install_executor_hooks
 
 _install_executor_hooks()
 del _install_executor_hooks
+
+# A remote exit-0 is not controller-visible success when sync_back=True unless
+# the node returns a valid delta and the exact bytes are present in the
+# controller worktree. Install this after the multi-node bridge so it wraps the
+# final MultiNodeExecutor implementation.
+from .remote_output_guard import install as _install_remote_output_guard
+
+_install_remote_output_guard()
+del _install_remote_output_guard
