@@ -61,6 +61,7 @@ class Command:
     argv: tuple[str, ...]
     service: str | None
     authorization_explicit: bool
+    idempotency: str
 
 
 def utc_now() -> dt.datetime:
@@ -178,6 +179,17 @@ def validate_command(raw: dict[str, Any], cfg: SupervisorConfig, *, now: dt.date
     explicit = bool(auth.get("explicit", False))
     if effect_class != "read_only" and not explicit:
         raise OOBError("non-read-only command requires authorization.explicit=true")
+    if action == "exec" and not explicit:
+        raise OOBError("generic exec always requires authorization.explicit=true")
+
+    idempotency = str(raw.get(
+        "idempotency",
+        "safe_retry" if effect_class == "read_only" else "no_retry",
+    )).strip()
+    if idempotency not in {"safe_retry", "no_retry"}:
+        raise OOBError("idempotency must be safe_retry or no_retry")
+    if effect_class != "read_only" and idempotency != "no_retry":
+        raise OOBError("mutating effect classes must use idempotency=no_retry")
 
     timeout_seconds = int(raw.get("timeout_seconds", cfg.default_timeout_seconds))
     if timeout_seconds < 1 or timeout_seconds > 1800:
@@ -234,7 +246,26 @@ def validate_command(raw: dict[str, Any], cfg: SupervisorConfig, *, now: dt.date
         argv=argv,
         service=service_text,
         authorization_explicit=explicit,
+        idempotency=idempotency,
     )
+
+
+SECRET_PATTERNS = (
+    re.compile(r"(?i)(authorization:\s*bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)((?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*)[^\s]+"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+)
+
+
+def redact_output(text: str) -> str:
+    value = text
+    for pattern in SECRET_PATTERNS:
+        if pattern.groups:
+            value = pattern.sub(lambda m: m.group(1) + "<redacted>", value)
+        else:
+            value = pattern.sub("<redacted>", value)
+    return value
 
 
 def run_process(argv: list[str], *, cwd: str | None, timeout: int, max_output_bytes: int) -> dict[str, Any]:
@@ -271,8 +302,8 @@ def run_process(argv: list[str], *, cwd: str | None, timeout: int, max_output_by
         "duration_seconds": round((finished - started).total_seconds(), 6),
         "timed_out": timed_out,
         "returncode": rc,
-        "stdout": stdout.decode("utf-8", errors="replace"),
-        "stderr": stderr.decode("utf-8", errors="replace"),
+        "stdout": redact_output(stdout.decode("utf-8", errors="replace")),
+        "stderr": redact_output(stderr.decode("utf-8", errors="replace")),
         "stdout_truncated": len(stdout_all) > max_output_bytes,
         "stderr_truncated": len(stderr_all) > max_output_bytes,
     }
@@ -464,7 +495,15 @@ def save_local_record(cfg: SupervisorConfig, operation_id: str, value: dict[str,
     os.replace(temp, path)
 
 
-def build_result(command: Command, cfg: SupervisorConfig, *, status: str, execution: dict[str, Any] | None, error: str | None) -> dict[str, Any]:
+def build_result(
+    command: Command,
+    cfg: SupervisorConfig,
+    *,
+    status: str,
+    execution: dict[str, Any] | None,
+    error: str | None,
+    command_source_commit: str | None,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "operation_id": command.operation_id,
@@ -472,8 +511,10 @@ def build_result(command: Command, cfg: SupervisorConfig, *, status: str, execut
         "host_observed": cfg.host_id,
         "nonce": command.nonce,
         "command_digest_sha256": digest_json(command.raw),
+        "command_source_commit": command_source_commit,
         "action": command.action,
         "effect_class": command.effect_class,
+        "idempotency": command.idempotency,
         "status": status,
         "observed_at": utc_now().isoformat(),
         "host_identity": {
@@ -502,12 +543,75 @@ def process_command_file(cfg: SupervisorConfig, repo_dir: Path, command_file: Pa
     op_id = str(raw.get("operation_id", "")).strip()
     if not OP_ID_RE.match(op_id):
         return False
+
+    source_commit_proc = _git(cfg, ["rev-parse", f"origin/{cfg.dispatch_branch}"], cwd=repo_dir)
+    source_commit = source_commit_proc.stdout.decode("ascii", errors="replace").strip() or None
     command_digest = digest_json(raw)
+    branch = result_branch(cfg.host_id, op_id)
+
     local = load_local_record(cfg, op_id)
-    if local:
-        if local.get("command_digest_sha256") != command_digest:
-            return False
+    if local and local.get("command_digest_sha256") != command_digest:
         return False
+
+    if remote_branch_exists(cfg, repo_dir, branch):
+        save_local_record(cfg, op_id, {
+            "operation_id": op_id,
+            "command_digest_sha256": command_digest,
+            "state": "PUBLISHED",
+            "result_branch": branch,
+            "status": (local or {}).get("status", "REMOTE_RESULT_ALREADY_EXISTS"),
+        })
+        return False
+
+    if local:
+        state = str(local.get("state", ""))
+        if state == "PUBLISHED":
+            return False
+        if state == "EXECUTED_UNPUBLISHED":
+            payload = local.get("payload")
+            if not isinstance(payload, dict):
+                return False
+            published = publish_result(cfg, repo_dir, _command_from_cached_raw(raw, cfg), payload)
+            save_local_record(cfg, op_id, {
+                "operation_id": op_id,
+                "command_digest_sha256": command_digest,
+                "state": "PUBLISHED",
+                "result_branch": published,
+                "status": payload.get("status"),
+                "result_digest_sha256": payload.get("result_digest_sha256"),
+            })
+            return True
+        if state == "PREPARED":
+            try:
+                prepared_command = validate_command(raw, cfg)
+            except Exception:
+                return False
+            if prepared_command.idempotency != "safe_retry":
+                payload = build_result(
+                    prepared_command,
+                    cfg,
+                    status="UNKNOWN",
+                    execution=None,
+                    error="previous supervisor stopped after PREPARED; effect outcome is unknown and no retry was attempted",
+                    command_source_commit=source_commit,
+                )
+                save_local_record(cfg, op_id, {
+                    "operation_id": op_id,
+                    "command_digest_sha256": command_digest,
+                    "state": "EXECUTED_UNPUBLISHED",
+                    "status": "UNKNOWN",
+                    "payload": payload,
+                })
+                published = publish_result(cfg, repo_dir, prepared_command, payload)
+                save_local_record(cfg, op_id, {
+                    "operation_id": op_id,
+                    "command_digest_sha256": command_digest,
+                    "state": "PUBLISHED",
+                    "result_branch": published,
+                    "status": "UNKNOWN",
+                    "result_digest_sha256": payload["result_digest_sha256"],
+                })
+                return True
 
     try:
         command = validate_command(raw, cfg)
@@ -527,27 +631,46 @@ def process_command_file(cfg: SupervisorConfig, repo_dir: Path, command_file: Pa
                 argv=(),
                 service=None,
                 authorization_explicit=False,
+                idempotency="no_retry",
             )
-            payload = build_result(command, cfg, status="REJECTED", execution=None, error=str(exc))
-            branch = publish_result(cfg, repo_dir, command, payload)
+            payload = build_result(
+                command,
+                cfg,
+                status="REJECTED",
+                execution=None,
+                error=str(exc),
+                command_source_commit=source_commit,
+            )
             save_local_record(cfg, op_id, {
                 "operation_id": op_id,
                 "command_digest_sha256": command_digest,
-                "result_branch": branch,
+                "state": "EXECUTED_UNPUBLISHED",
                 "status": "REJECTED",
+                "payload": payload,
+            })
+            published = publish_result(cfg, repo_dir, command, payload)
+            save_local_record(cfg, op_id, {
+                "operation_id": op_id,
+                "command_digest_sha256": command_digest,
+                "state": "PUBLISHED",
+                "result_branch": published,
+                "status": "REJECTED",
+                "result_digest_sha256": payload["result_digest_sha256"],
             })
             return True
         except Exception:
             return False
 
-    if remote_branch_exists(cfg, repo_dir, result_branch(cfg.host_id, command.operation_id)):
-        save_local_record(cfg, op_id, {
-            "operation_id": op_id,
-            "command_digest_sha256": command_digest,
-            "result_branch": result_branch(cfg.host_id, command.operation_id),
-            "status": "REMOTE_RESULT_ALREADY_EXISTS",
-        })
-        return False
+    save_local_record(cfg, op_id, {
+        "operation_id": op_id,
+        "command_digest_sha256": command_digest,
+        "state": "PREPARED",
+        "action": command.action,
+        "effect_class": command.effect_class,
+        "idempotency": command.idempotency,
+        "prepared_at": utc_now().isoformat(),
+        "command_source_commit": source_commit,
+    })
 
     try:
         execution = execute_command(command, cfg)
@@ -560,20 +683,67 @@ def process_command_file(cfg: SupervisorConfig, repo_dir: Path, command_file: Pa
             status = "PASS"
         else:
             status = "FAIL"
-        payload = build_result(command, cfg, status=status, execution=execution, error=None)
+        payload = build_result(
+            command,
+            cfg,
+            status=status,
+            execution=execution,
+            error=None,
+            command_source_commit=source_commit,
+        )
     except Exception as exc:
-        payload = build_result(command, cfg, status="ERROR", execution=None, error=f"{type(exc).__name__}: {exc}")
+        payload = build_result(
+            command,
+            cfg,
+            status="ERROR",
+            execution=None,
+            error=f"{type(exc).__name__}: {exc}",
+            command_source_commit=source_commit,
+        )
 
-    branch = publish_result(cfg, repo_dir, command, payload)
     save_local_record(cfg, op_id, {
         "operation_id": op_id,
         "command_digest_sha256": command_digest,
-        "result_branch": branch,
+        "state": "EXECUTED_UNPUBLISHED",
+        "status": payload["status"],
+        "payload": payload,
+    })
+
+    published = publish_result(cfg, repo_dir, command, payload)
+    save_local_record(cfg, op_id, {
+        "operation_id": op_id,
+        "command_digest_sha256": command_digest,
+        "state": "PUBLISHED",
+        "result_branch": published,
         "result_path": str(result_path(op_id)).replace(os.sep, "/"),
         "status": payload["status"],
         "result_digest_sha256": payload["result_digest_sha256"],
     })
     return True
+
+
+def _command_from_cached_raw(raw: dict[str, Any], cfg: SupervisorConfig) -> Command:
+    try:
+        return validate_command(raw, cfg)
+    except Exception:
+        return Command(
+            raw=raw,
+            operation_id=str(raw.get("operation_id", "")),
+            target_host=cfg.host_id,
+            nonce=str(raw.get("nonce", "")),
+            created_at=utc_now(),
+            expires_at=utc_now() + dt.timedelta(minutes=1),
+            action=str(raw.get("action", "cached")),
+            effect_class=str(raw.get("effect_class", "cached")),
+            timeout_seconds=cfg.default_timeout_seconds,
+            cwd=str(raw.get("cwd", "")) or None,
+            argv=tuple(str(x) for x in raw.get("argv", []) if isinstance(x, str)),
+            service=str(raw.get("service", "")) or None,
+            authorization_explicit=bool((raw.get("authorization") or {}).get("explicit", False))
+            if isinstance(raw.get("authorization") or {}, dict)
+            else False,
+            idempotency=str(raw.get("idempotency", "no_retry")),
+        )
 
 
 def scan_once(cfg: SupervisorConfig) -> int:
