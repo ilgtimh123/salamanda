@@ -12,9 +12,14 @@ class BrowserManualReconcileTests(unittest.TestCase):
         self.assertIn('type: "SALAMANDA_RECONCILE_NOW"', OPTIONS)
         refresh_start = OPTIONS.index('$("#refresh").addEventListener')
         refresh_body = OPTIONS[refresh_start:]
+        self.assertIn('await reconcilePending()', refresh_body)
+
+        reconcile_start = OPTIONS.index('async function reconcilePending')
+        reconcile_end = OPTIONS.index('$("#workers").addEventListener', reconcile_start)
+        reconcile_body = OPTIONS[reconcile_start:reconcile_end]
         self.assertLess(
-            refresh_body.index('SALAMANDA_RECONCILE_NOW'),
-            refresh_body.index('await render()'),
+            reconcile_body.index('SALAMANDA_RECONCILE_NOW'),
+            reconcile_body.index('await render()'),
         )
 
     def test_manual_reconcile_probes_submitted_running_and_verify(self):
