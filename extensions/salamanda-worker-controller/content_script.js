@@ -45,12 +45,24 @@ const HUMAN_CHALLENGE_PATTERNS = [
   "xác minh rằng bạn là con người"
 ];
 
-const CONVERSATION_TURN_SELECTORS = [
+// These selectors are taken from the currently observed ChatGPT DOM. Keep
+// older fallbacks because ChatGPT deploys multiple DOM variants.
+const TURN_ROOT_SELECTORS = [
+  "[data-turn-key]",
+  "[data-content-search-turn-key]",
   "[data-testid^='conversation-turn-']",
   "main article"
 ];
 
+const USER_MESSAGE_SELECTORS = [
+  "[data-user-message-bubble='true']",
+  "[data-content-search-unit-key$=':user']",
+  "[data-chatgpt-search-unit-key$=':user']",
+  "[data-message-author-role='user']"
+];
+
 const ASSISTANT_CONTENT_SELECTORS = [
+  "[data-markdown-text-style='assistant-message']",
   "[data-message-author-role='assistant']",
   "[data-testid*='assistant']",
   ".markdown",
@@ -133,26 +145,6 @@ function authoredTurns() {
   }));
 }
 
-function conversationTurnNodes() {
-  for (const selector of CONVERSATION_TURN_SELECTORS) {
-    const nodes = [...document.querySelectorAll(selector)].filter((node) => (node.textContent || "").trim());
-    if (nodes.length) return nodes;
-  }
-  return [];
-}
-
-function turnRole(node) {
-  const direct = node.getAttribute?.("data-message-author-role") || "";
-  if (direct) return direct;
-  return node.querySelector?.("[data-message-author-role]")?.getAttribute("data-message-author-role") || "";
-}
-
-function turnLooksAssistant(node) {
-  const role = turnRole(node);
-  if (role) return role === "assistant";
-  return ASSISTANT_CONTENT_SELECTORS.some((selector) => Boolean(node.querySelector?.(selector)));
-}
-
 function findNonceTextNode(nonce) {
   if (!nonce || !document.body) return null;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -164,21 +156,65 @@ function findNonceTextNode(nonce) {
   return null;
 }
 
+function userMessageForNonce(nonce) {
+  if (!nonce) return null;
+  for (const selector of USER_MESSAGE_SELECTORS) {
+    const match = [...document.querySelectorAll(selector)].find((node) =>
+      (node.textContent || "").includes(nonce)
+    );
+    if (match) return match;
+  }
+  return null;
+}
+
+function closestTurnRoot(node) {
+  if (!node) return null;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  if (!element) return null;
+  for (const selector of TURN_ROOT_SELECTORS) {
+    const root = element.closest(selector);
+    if (root) return root;
+  }
+  return null;
+}
+
+function promptTurnForNonce(nonce) {
+  const user = userMessageForNonce(nonce);
+  if (user) {
+    const root = closestTurnRoot(user);
+    if (root) return root;
+  }
+  return closestTurnRoot(findNonceTextNode(nonce));
+}
+
+function turnHasAssistantContent(turnRoot) {
+  if (!turnRoot) return false;
+  for (const selector of ASSISTANT_CONTENT_SELECTORS) {
+    const matches = [...turnRoot.querySelectorAll(selector)];
+    if (matches.some((node) => (node.textContent || "").trim().length > 0)) return true;
+  }
+  return false;
+}
+
 function comesAfter(referenceNode, candidateNode) {
   if (!referenceNode || !candidateNode || referenceNode === candidateNode) return false;
   return Boolean(referenceNode.compareDocumentPosition(candidateNode) & Node.DOCUMENT_POSITION_FOLLOWING);
 }
 
 function assistantEvidenceAfterNonce(nonce) {
+  // Preferred path for the current ChatGPT DOM: the user prompt and all
+  // assistant activity/content for that request share one data-turn-key root.
+  const turnRoot = promptTurnForNonce(nonce);
+  if (turnRoot && turnHasAssistantContent(turnRoot)) return true;
+
+  // Compatibility fallback for older DOM variants where user/assistant are
+  // separate sibling containers.
   const nonceNode = findNonceTextNode(nonce);
   if (!nonceNode) return false;
-
   for (const selector of ASSISTANT_CONTENT_SELECTORS) {
-    const candidates = [...document.querySelectorAll(selector)];
-    for (const candidate of candidates) {
+    for (const candidate of document.querySelectorAll(selector)) {
       const text = (candidate.textContent || "").trim();
-      if (!text) continue;
-      if (comesAfter(nonceNode, candidate)) return true;
+      if (text && comesAfter(nonceNode, candidate)) return true;
     }
   }
   return false;
@@ -188,14 +224,14 @@ function nonceSeen(nonce) {
   if (!nonce) return false;
   const turns = authoredTurns();
   if (turns.some((turn) => turn.role === "user" && turn.text.includes(nonce))) return true;
-
-  if (findNonceTextNode(nonce)) return true;
-
-  return conversationTurnNodes().some((node) => (node.textContent || "").includes(nonce));
+  if (userMessageForNonce(nonce)) return true;
+  return Boolean(findNonceTextNode(nonce));
 }
 
 function responseAfterNonce(nonce) {
   if (!nonce) return false;
+
+  // Preserve the explicit role path when that older markup exists.
   const turns = authoredTurns();
   let nonceIndex = -1;
   for (let index = 0; index < turns.length; index += 1) {
@@ -208,22 +244,7 @@ function responseAfterNonce(nonce) {
     if (explicitResponse) return true;
   }
 
-  const nodes = conversationTurnNodes();
-  let nonceNodeIndex = -1;
-  for (let index = 0; index < nodes.length; index += 1) {
-    if ((nodes[index].textContent || "").includes(nonce)) nonceNodeIndex = index;
-  }
-  if (nonceNodeIndex >= 0) {
-    const turnResponse = nodes.slice(nonceNodeIndex + 1).some((node) => {
-      const text = (node.textContent || "").trim();
-      return text.length > 0 && turnLooksAssistant(node);
-    });
-    if (turnResponse) return true;
-  }
-
-  // Last-resort current-DOM fallback: locate the exact nonce text node across
-  // the entire document, then require assistant-specific content that appears
-  // later in document order. Page text alone never proves completion.
+  // Current DOM path, grounded in the observed page source.
   return assistantEvidenceAfterNonce(nonce);
 }
 
