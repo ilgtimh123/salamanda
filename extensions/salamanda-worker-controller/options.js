@@ -1,5 +1,10 @@
 const $ = (selector) => document.querySelector(selector);
+const EXTENSION_VERSION = chrome.runtime.getManifest().version;
 let chatTabs = [];
+
+const TIMEZONE_ALIASES = new Map([
+  ["Asia/Saigon", "Asia/Ho_Chi_Minh"]
+]);
 
 function esc(value) {
   return String(value ?? "")
@@ -16,6 +21,14 @@ function fmt(iso) {
   return Number.isNaN(date.getTime()) ? esc(iso) : date.toLocaleString();
 }
 
+function canonicalTimezone(value) {
+  return TIMEZONE_ALIASES.get(value) || value;
+}
+
+function timezonesEquivalent(detected, expected) {
+  return canonicalTimezone(detected) === canonicalTimezone(expected);
+}
+
 async function call(message) {
   return chrome.runtime.sendMessage(message);
 }
@@ -24,6 +37,10 @@ function flash(text, type = "") {
   const node = $("#flash");
   node.className = type;
   node.textContent = text;
+}
+
+function staleRuntimeMessage() {
+  return `UI extension v${EXTENSION_VERSION} đang nói chuyện với service worker cũ. Đây là runtime mismatch, không phải lỗi worker. Bấm “Khởi động lại runtime”, sau đó mở lại controller nếu trang tự đóng.`;
 }
 
 async function loadChatTabs() {
@@ -49,12 +66,17 @@ async function render() {
   const response = await call({ type: "SALAMANDA_GET_CONTROLLER_STATE" });
   if (!response?.ok) {
     flash(response?.detail || response?.reason || "Không đọc được trạng thái controller", "error");
-    return;
+    return null;
   }
 
   const state = response.state;
-  const tzOk = state.detected_timezone === state.expected_timezone;
-  $("#timezone").innerHTML = `Timezone: <span class="mono">${esc(state.detected_timezone)}</span> · expected <span class="mono">${esc(state.expected_timezone)}</span>${tzOk ? "" : " · ⚠ lệch timezone"}`;
+  $("#runtime-version").textContent = `Extension package: v${EXTENSION_VERSION}`;
+
+  const tzOk = timezonesEquivalent(state.detected_timezone, state.expected_timezone);
+  const aliasNote = tzOk && state.detected_timezone !== state.expected_timezone
+    ? " · alias tương đương"
+    : "";
+  $("#timezone").innerHTML = `Timezone: <span class="mono">${esc(state.detected_timezone)}</span> · expected <span class="mono">${esc(state.expected_timezone)}</span>${aliasNote}${tzOk ? "" : " · ⚠ lệch timezone"}`;
 
   $("#workers").innerHTML = state.workers.map((worker) => `
     <tr data-worker="${esc(worker.worker_id)}">
@@ -82,6 +104,29 @@ async function render() {
       </td>
     </tr>
   `).join("");
+  return state;
+}
+
+async function reconcilePending({ silent = false } = {}) {
+  const result = await call({ type: "SALAMANDA_RECONCILE_NOW" });
+  if (!result?.ok) {
+    if (result?.reason === "unknown_message") {
+      flash(staleRuntimeMessage(), "error");
+    } else {
+      flash(result?.detail || result?.reason || "Không reconcile được trạng thái", "error");
+    }
+    return result;
+  }
+
+  if (!silent || result.recovered > 0) {
+    if (result.probed > 0) {
+      flash(`Đã probe ${result.probed} worker pending; ${result.recovered} worker đã xác nhận hoàn tất.`, "success");
+    } else if (!silent) {
+      flash("Không có worker SUBMITTED/RUNNING/VERIFY cần reconcile.");
+    }
+  }
+  await render();
+  return result;
 }
 
 $("#workers").addEventListener("click", async (event) => {
@@ -140,15 +185,7 @@ $("#refresh").addEventListener("click", async () => {
   const button = $("#refresh");
   button.disabled = true;
   try {
-    const result = await call({ type: "SALAMANDA_RECONCILE_NOW" });
-    if (!result?.ok) {
-      flash(result?.detail || result?.reason || "Không reconcile được trạng thái", "error");
-    } else if (result.probed > 0) {
-      flash(`Đã probe ${result.probed} worker pending; ${result.recovered} worker đã xác nhận hoàn tất.`, "success");
-    } else {
-      flash("Không có worker SUBMITTED/RUNNING/VERIFY cần reconcile.");
-    }
-    await render();
+    await reconcilePending();
   } catch (error) {
     flash(String(error), "error");
   } finally {
@@ -156,4 +193,16 @@ $("#refresh").addEventListener("click", async () => {
   }
 });
 
-void render();
+$("#reload-runtime").addEventListener("click", () => {
+  flash(`Đang khởi động lại Salamanda Worker Controller v${EXTENSION_VERSION}. Các tab ChatGPT và binding trong storage được giữ nguyên.`, "success");
+  setTimeout(() => chrome.runtime.reload(), 100);
+});
+
+void (async () => {
+  await render();
+  try {
+    await reconcilePending({ silent: true });
+  } catch (error) {
+    flash(String(error), "error");
+  }
+})();
