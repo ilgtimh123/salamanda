@@ -17,7 +17,10 @@ on:
 
 jobs:
   test:
-    runs-on: self-hosted
+    # Temporary validation branch only: use a hosted runner so browser-only
+    # regression coverage can execute while the persistent self-hosted runner
+    # is unavailable. This branch is not intended to replace main's runner policy.
+    runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
       - name: Checkout
