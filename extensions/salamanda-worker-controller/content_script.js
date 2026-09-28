@@ -47,6 +47,7 @@ const HUMAN_CHALLENGE_PATTERNS = [
 
 const CONVERSATION_TURN_SELECTORS = [
   "[data-testid^='conversation-turn-']",
+  "[data-testid*='conversation-turn']",
   "main article"
 ];
 
@@ -55,6 +56,16 @@ const ASSISTANT_CONTENT_SELECTORS = [
   "[data-testid*='assistant']",
   ".markdown",
   "[class*='markdown']"
+];
+
+const ASSISTANT_ACTION_SELECTORS = [
+  "button[data-testid*='copy-turn']",
+  "button[data-testid*='thumbs-up']",
+  "button[data-testid*='thumbs-down']",
+  "button[aria-label*='Good response']",
+  "button[aria-label*='Bad response']",
+  "button[aria-label*='Read aloud']",
+  "button[aria-label*='Đọc']"
 ];
 
 function sleep(ms) {
@@ -88,6 +99,10 @@ function isGenerating() {
 
 function visiblePageText() {
   return (document.body?.innerText || document.body?.textContent || "").slice(0, 80_000).toLowerCase();
+}
+
+function fullPageText() {
+  return document.body?.innerText || document.body?.textContent || "";
 }
 
 function isAuthGate() {
@@ -153,15 +168,58 @@ function turnLooksAssistant(node) {
   return ASSISTANT_CONTENT_SELECTORS.some((selector) => Boolean(node.querySelector?.(selector)));
 }
 
+function exactNonceElement(nonce) {
+  if (!nonce || !document.body) return null;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let fallback = null;
+  while (walker.nextNode()) {
+    const textNode = walker.currentNode;
+    if (!(textNode.nodeValue || "").includes(nonce)) continue;
+    const parent = textNode.parentElement;
+    if (!parent) continue;
+    fallback = parent;
+    const style = getComputedStyle(parent);
+    const rect = parent.getBoundingClientRect();
+    if (style.visibility !== "hidden" && style.display !== "none" && rect.width > 0 && rect.height > 0) {
+      return parent;
+    }
+  }
+  return fallback;
+}
+
+function nodeFollows(origin, candidate) {
+  if (!origin || !candidate || origin === candidate) return false;
+  if (candidate.contains?.(origin) || origin.contains?.(candidate)) return false;
+  return Boolean(origin.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_FOLLOWING);
+}
+
+function assistantEvidenceAfterNonce(nonce) {
+  const origin = exactNonceElement(nonce);
+  if (!origin) return false;
+
+  const selector = [...ASSISTANT_CONTENT_SELECTORS, ...ASSISTANT_ACTION_SELECTORS].join(",");
+  const candidates = [...document.querySelectorAll(selector)];
+  return candidates.some((candidate) => {
+    if (!nodeFollows(origin, candidate)) return false;
+    if (candidate.closest?.("form") || candidate.closest?.("[contenteditable='true']")) return false;
+    const role = candidate.getAttribute?.("data-message-author-role") ||
+      candidate.querySelector?.("[data-message-author-role]")?.getAttribute("data-message-author-role") || "";
+    if (role && role !== "assistant") return false;
+    if (ASSISTANT_ACTION_SELECTORS.some((actionSelector) => candidate.matches?.(actionSelector))) return true;
+    return (candidate.textContent || "").trim().length > 0;
+  });
+}
+
 function nonceSeen(nonce) {
   if (!nonce) return false;
   const turns = authoredTurns();
   if (turns.some((turn) => turn.role === "user" && turn.text.includes(nonce))) return true;
+  if (conversationTurnNodes().some((node) => (node.textContent || "").includes(nonce))) return true;
 
-  // ChatGPT periodically changes which inner node owns data-message-author-role.
-  // Fall back to stable conversation-turn containers instead of treating the
-  // presence of unrelated role-bearing nodes as proof that the nonce is absent.
-  return conversationTurnNodes().some((node) => (node.textContent || "").includes(nonce));
+  // The nonce is a unique UUID-bearing dispatch identity. For long ChatGPT
+  // conversations it may be outside any bounded text prefix, so exact full-DOM
+  // presence is safe evidence that the submitted user turn is visible.
+  return fullPageText().includes(nonce);
 }
 
 function responseAfterNonce(nonce) {
@@ -178,21 +236,24 @@ function responseAfterNonce(nonce) {
     if (explicitResponse) return true;
   }
 
-  // Current ChatGPT DOM can omit/move data-message-author-role while keeping
-  // ordered conversation-turn containers. Find the nonce-bearing turn, then
-  // require a later turn that has assistant-specific markup. This remains
-  // fail-closed: arbitrary page text or a later user turn does not count.
   const nodes = conversationTurnNodes();
   let nonceNodeIndex = -1;
   for (let index = 0; index < nodes.length; index += 1) {
     if ((nodes[index].textContent || "").includes(nonce)) nonceNodeIndex = index;
   }
-  if (nonceNodeIndex < 0) return false;
+  if (nonceNodeIndex >= 0) {
+    const turnResponse = nodes.slice(nonceNodeIndex + 1).some((node) => {
+      const text = (node.textContent || "").trim();
+      return text.length > 0 && turnLooksAssistant(node);
+    });
+    if (turnResponse) return true;
+  }
 
-  return nodes.slice(nonceNodeIndex + 1).some((node) => {
-    const text = (node.textContent || "").trim();
-    return text.length > 0 && turnLooksAssistant(node);
-  });
+  // Last-resort DOM-order proof for current ChatGPT layouts that omit both
+  // message-role and conversation-turn attributes. Page text alone is never
+  // enough for completion; require assistant-specific markup/actions after the
+  // exact nonce element in document order.
+  return assistantEvidenceAfterNonce(nonce);
 }
 
 function clearComposer(composer) {
