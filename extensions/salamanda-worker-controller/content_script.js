@@ -45,6 +45,48 @@ const HUMAN_CHALLENGE_PATTERNS = [
   "xác minh rằng bạn là con người"
 ];
 
+// These selectors are grounded in the page source captured from the current
+// ChatGPT UI. Keep older fallbacks because ChatGPT deploys multiple variants.
+const TURN_ROOT_SELECTORS = [
+  "[data-turn-key]",
+  "[data-content-search-turn-key]",
+  "[data-testid^='conversation-turn-']",
+  "main article"
+];
+
+const USER_MESSAGE_SELECTORS = [
+  "[data-user-message-bubble='true']",
+  "[data-content-search-unit-key$=':user']",
+  "[data-chatgpt-search-unit-key$=':user']",
+  "[data-message-author-role='user']"
+];
+
+const ASSISTANT_UNIT_SELECTORS = [
+  "[data-content-search-unit-key$=':assistant']",
+  "[data-chatgpt-search-unit-key$=':assistant']",
+  "[data-message-author-role='assistant']"
+];
+
+const ASSISTANT_CONTENT_SELECTORS = [
+  "[data-markdown-text-style='assistant-message']",
+  "[data-message-author-role='assistant']",
+  "[data-testid*='assistant']",
+  ".markdown",
+  "[class*='markdown']"
+];
+
+// In the captured completed response the assistant unit exposes stable action
+// controls such as Copy / Rate response / Read aloud / Regenerate response.
+// These controls are stronger completion evidence than arbitrary page text.
+const ASSISTANT_COMPLETE_ACTION_SELECTORS = [
+  "button[aria-label='Copy']",
+  "button[aria-label='Rate response']",
+  "button[aria-label='Read aloud']",
+  "button[aria-label='Regenerate response']"
+];
+
+const DETECTOR_VERSION = "observed-turn-dom-v2";
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -121,28 +163,153 @@ function authoredTurns() {
   }));
 }
 
+function findNonceTextNode(nonce) {
+  if (!nonce || !document.body) return null;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    if ((node.nodeValue || "").includes(nonce)) return node;
+    node = walker.nextNode();
+  }
+  return null;
+}
+
+function userMessageForNonce(nonce) {
+  if (!nonce) return null;
+  for (const selector of USER_MESSAGE_SELECTORS) {
+    const match = [...document.querySelectorAll(selector)].find((node) =>
+      (node.textContent || "").includes(nonce)
+    );
+    if (match) return match;
+  }
+  return null;
+}
+
+function closestTurnRoot(node) {
+  if (!node) return null;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  if (!element) return null;
+  for (const selector of TURN_ROOT_SELECTORS) {
+    const root = element.closest(selector);
+    if (root) return root;
+  }
+  return null;
+}
+
+function promptTurnForNonce(nonce) {
+  const user = userMessageForNonce(nonce);
+  if (user) {
+    const root = closestTurnRoot(user);
+    if (root) return root;
+  }
+  return closestTurnRoot(findNonceTextNode(nonce));
+}
+
+function firstDescendantMatching(root, selectors) {
+  if (!root) return null;
+  for (const selector of selectors) {
+    const node = root.querySelector(selector);
+    if (node) return node;
+  }
+  return null;
+}
+
+function assistantUnitInTurn(turnRoot) {
+  return firstDescendantMatching(turnRoot, ASSISTANT_UNIT_SELECTORS);
+}
+
+function assistantContentIn(root) {
+  if (!root) return null;
+  for (const selector of ASSISTANT_CONTENT_SELECTORS) {
+    const matches = [...root.querySelectorAll(selector)];
+    const content = matches.find((node) => (node.textContent || "").trim().length > 0);
+    if (content) return content;
+  }
+  return null;
+}
+
+function turnHasAssistantContent(turnRoot) {
+  return Boolean(assistantContentIn(turnRoot));
+}
+
+function assistantUnitHasCompletionAction(unit) {
+  return Boolean(firstDescendantMatching(unit, ASSISTANT_COMPLETE_ACTION_SELECTORS));
+}
+
+function turnHasCompletedAssistantResponse(turnRoot) {
+  if (!turnRoot) return false;
+  const unit = assistantUnitInTurn(turnRoot);
+  if (!unit) return false;
+  return Boolean(assistantContentIn(unit) && assistantUnitHasCompletionAction(unit));
+}
+
+function comesAfter(referenceNode, candidateNode) {
+  if (!referenceNode || !candidateNode || referenceNode === candidateNode) return false;
+  return Boolean(referenceNode.compareDocumentPosition(candidateNode) & Node.DOCUMENT_POSITION_FOLLOWING);
+}
+
+function assistantEvidenceAfterNonce(nonce) {
+  // Current ChatGPT DOM: the nonce-bearing user message and its assistant
+  // response share one data-turn-key root. Require completed-response controls
+  // when that structure is available so arbitrary text cannot close a dispatch.
+  const turnRoot = promptTurnForNonce(nonce);
+  if (turnRoot && turnHasCompletedAssistantResponse(turnRoot)) return true;
+
+  // Compatibility path: some variants expose assistant content in the same
+  // turn but do not expose the current assistant-unit action controls.
+  if (turnRoot && turnHasAssistantContent(turnRoot) && !isGenerating()) return true;
+
+  // Older DOM variants render user/assistant as separate sibling containers.
+  const nonceNode = findNonceTextNode(nonce);
+  if (!nonceNode) return false;
+  for (const selector of ASSISTANT_CONTENT_SELECTORS) {
+    for (const candidate of document.querySelectorAll(selector)) {
+      const text = (candidate.textContent || "").trim();
+      if (text && comesAfter(nonceNode, candidate) && !isGenerating()) return true;
+    }
+  }
+  return false;
+}
+
 function nonceSeen(nonce) {
   if (!nonce) return false;
   const turns = authoredTurns();
-  if (turns.length) {
-    return turns.some((turn) => turn.role === "user" && turn.text.includes(nonce));
-  }
-  const fallback = [...document.querySelectorAll("article, main [data-testid*='conversation-turn']")]
-    .slice(-12)
-    .map((node) => node.textContent?.trim() || "")
-    .join("\n");
-  return fallback.includes(nonce);
+  if (turns.some((turn) => turn.role === "user" && turn.text.includes(nonce))) return true;
+  if (userMessageForNonce(nonce)) return true;
+  return Boolean(findNonceTextNode(nonce));
 }
 
 function responseAfterNonce(nonce) {
   if (!nonce) return false;
+
+  // Preserve the explicit role path when that older markup exists.
   const turns = authoredTurns();
   let nonceIndex = -1;
   for (let index = 0; index < turns.length; index += 1) {
     if (turns[index].role === "user" && turns[index].text.includes(nonce)) nonceIndex = index;
   }
-  if (nonceIndex < 0) return false;
-  return turns.slice(nonceIndex + 1).some((turn) => turn.role === "assistant" && turn.text.length > 0);
+  if (nonceIndex >= 0) {
+    const explicitResponse = turns
+      .slice(nonceIndex + 1)
+      .some((turn) => turn.role === "assistant" && turn.text.length > 0);
+    if (explicitResponse && !isGenerating()) return true;
+  }
+
+  return assistantEvidenceAfterNonce(nonce);
+}
+
+function detectorEvidence(nonce) {
+  const user = userMessageForNonce(nonce);
+  const turnRoot = promptTurnForNonce(nonce);
+  const assistantUnit = assistantUnitInTurn(turnRoot);
+  return {
+    detectorVersion: DETECTOR_VERSION,
+    userMessageMatched: Boolean(user),
+    turnRootMatched: Boolean(turnRoot),
+    assistantUnitMatched: Boolean(assistantUnit),
+    assistantContentMatched: Boolean(assistantContentIn(assistantUnit || turnRoot)),
+    assistantCompletionActionMatched: Boolean(assistantUnit && assistantUnitHasCompletionAction(assistantUnit))
+  };
 }
 
 function clearComposer(composer) {
@@ -308,6 +475,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         pageGateReason: pageGateReason(),
         nonceSeen: nonceSeen(message.nonce),
         responseAfterNonce: responseAfterNonce(message.nonce),
+        evidence: detectorEvidence(message.nonce),
         conversationUrl: location.href,
         title: document.title
       });

@@ -490,6 +490,100 @@ async function pollWorker(workerId) {
   await saveState(state);
 }
 
+function probeSnapshot(result) {
+  return {
+    checked_at: nowIso(),
+    detector_version: result?.detectorVersion || null,
+    generating: Boolean(result?.generating),
+    nonce_seen: Boolean(result?.nonceSeen),
+    response_after_nonce: Boolean(result?.responseAfterNonce),
+    page_gate_reason: result?.pageGateReason || null,
+    user_message_matched: result?.diagnostics?.userMessageMatched ?? null,
+    turn_root_matched: result?.diagnostics?.turnRootMatched ?? null,
+    assistant_unit_matched: result?.diagnostics?.assistantUnitMatched ?? null,
+    assistant_content_matched: result?.diagnostics?.assistantContentMatched ?? null,
+    assistant_completion_action_matched: result?.diagnostics?.assistantCompletionActionMatched ?? null
+  };
+}
+
+async function manualReconcilePendingWorkers() {
+  const state = await ensureState();
+  const results = [];
+  let recovered = 0;
+
+  for (const worker of state.workers) {
+    if (!worker.pending || !["SUBMITTED", "RUNNING", "VERIFY"].includes(worker.runtime_state)) continue;
+
+    const before = worker.runtime_state;
+    const tab = await getTab(worker.tab_id);
+    if (!tab) {
+      results.push({ workerId: worker.worker_id, before, after: before, reason: "tab_missing" });
+      continue;
+    }
+
+    const result = await sendToTab(tab.id, {
+      type: "SALAMANDA_GET_STATUS",
+      nonce: worker.pending.nonce
+    });
+
+    worker.pending.last_manual_probe = probeSnapshot(result);
+
+    if (!result?.ok) {
+      worker.runtime_state = "VERIFY";
+      worker.last_error = result?.reason || "status_probe_failed";
+      results.push({ workerId: worker.worker_id, before, after: worker.runtime_state, reason: worker.last_error });
+      continue;
+    }
+
+    worker.conversation_url = result.conversationUrl || worker.conversation_url;
+
+    if (result.pageGateReason === "auth_required" || result.pageGateReason === "captcha_required") {
+      worker.runtime_state = "WAITING_USER";
+      worker.last_error = result.pageGateReason;
+      results.push({ workerId: worker.worker_id, before, after: worker.runtime_state, reason: result.pageGateReason });
+      continue;
+    }
+
+    if (result.pageGateReason === "conversation_limit" && !result.nonceSeen) {
+      worker.runtime_state = "VERIFY";
+      worker.last_error = "Conversation limit appeared and the dispatch nonce is not visible; manual reconcile will not replay the prompt.";
+      results.push({ workerId: worker.worker_id, before, after: worker.runtime_state, reason: "conversation_limit_without_nonce" });
+      continue;
+    }
+
+    if (result.generating) {
+      worker.runtime_state = "RUNNING";
+      worker.last_error = null;
+      results.push({ workerId: worker.worker_id, before, after: worker.runtime_state, reason: "generating" });
+      continue;
+    }
+
+    if (result.nonceSeen && result.responseAfterNonce) {
+      worker.runtime_state = "IDLE";
+      worker.last_complete_at = nowIso();
+      worker.pending.status = "OBSERVED_COMPLETE";
+      worker.last_error = null;
+      await chrome.alarms.clear(`${POLL_PREFIX}${worker.worker_id}`);
+      recovered += 1;
+      results.push({ workerId: worker.worker_id, before, after: worker.runtime_state, reason: "observed_complete" });
+      continue;
+    }
+
+    if (before === "VERIFY") {
+      worker.runtime_state = "VERIFY";
+    } else {
+      worker.runtime_state = "SUBMITTED";
+    }
+    worker.last_error = result.nonceSeen
+      ? "Prompt is present; assistant completion evidence is still ambiguous."
+      : "Submitted dispatch nonce is not visible; manual reconcile will not replay the prompt.";
+    results.push({ workerId: worker.worker_id, before, after: worker.runtime_state, reason: "ambiguous" });
+  }
+
+  await saveState(state);
+  return { ok: true, probed: results.length, recovered, results, state };
+}
+
 async function handleDispatchAlarm(workerId, scheduledTime) {
   const slotKey = `${workerId}:${Math.floor(scheduledTime / 60_000)}`;
   await dispatchAttempt(workerId, slotKey, scheduledTime, false);
@@ -548,6 +642,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     try {
       if (message?.type === "SALAMANDA_GET_CONTROLLER_STATE") {
         sendResponse({ ok: true, state: await ensureState() });
+        return;
+      }
+
+      if (message?.type === "SALAMANDA_RECONCILE_NOW") {
+        sendResponse(await manualReconcilePendingWorkers());
         return;
       }
 
