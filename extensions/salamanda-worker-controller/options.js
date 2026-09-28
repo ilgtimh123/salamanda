@@ -136,5 +136,24 @@ $("#open-all").addEventListener("click", async () => {
   }
 });
 
-$("#refresh").addEventListener("click", () => void render());
+$("#refresh").addEventListener("click", async () => {
+  const button = $("#refresh");
+  button.disabled = true;
+  try {
+    const result = await call({ type: "SALAMANDA_RECONCILE_NOW" });
+    if (!result?.ok) {
+      flash(result?.detail || result?.reason || "Không reconcile được trạng thái", "error");
+    } else if (result.probed > 0) {
+      flash(`Đã probe ${result.probed} worker pending; ${result.recovered} worker đã xác nhận hoàn tất.`, "success");
+    } else {
+      flash("Không có worker SUBMITTED/RUNNING/VERIFY cần reconcile.");
+    }
+    await render();
+  } catch (error) {
+    flash(String(error), "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
 void render();
