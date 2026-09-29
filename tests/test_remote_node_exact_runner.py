@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import json
+import os
+import tempfile
+import unittest
+
+from salamanda.config import ExecutionConfig, NodeConfig
+from salamanda.multinode import build_worktree_bundle
+from salamanda.remote_node import NodeAgentState
+
+
+class ExactRemoteRunnerLaunchTests(unittest.TestCase):
+    def test_submit_launches_exact_runner_file_and_persists_provenance(self):
+        token_name = "SALAMANDA_EXACT_RUNNER_TEST_TOKEN"
+        os.environ[token_name] = "test-token-value"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            node_root = root / "node"
+            source = root / "source"
+            source.mkdir()
+            (source / "seed.txt").write_text("seed", encoding="utf-8")
+
+            node = NodeConfig(
+                id="win-test",
+                mode="remote-http",
+                endpoint="http://127.0.0.1:8781",
+                token_env=token_name,
+                os="windows",
+                capabilities=("cpu",),
+                cpu_cores=4,
+                ram_mb=8192,
+                reserve_ram_mb=0,
+                work_root=str(node_root),
+            )
+            execution = ExecutionConfig(
+                nodes=(node,),
+                max_bundle_bytes=4 * 1024 * 1024,
+                max_sync_bytes=4 * 1024 * 1024,
+            )
+            cfg = SimpleNamespace(execution=execution)
+            state = NodeAgentState(cfg, node)
+            self.assertTrue(
+                getattr(NodeAgentState, "_SALAMANDA_EXACT_RUNNER_LAUNCH", False)
+            )
+
+            payload = {
+                "schema": 1,
+                "job_id": "exact-runner-test-job",
+                "argv": ["python", "-c", "print('ok')"],
+                "cwd": ".",
+                "timeout_seconds": 30,
+                "environment": {},
+                "path_prepend": [],
+                "resources": {
+                    "cpu_cores": 1,
+                    "ram_mb": 0,
+                    "gpu": False,
+                    "vram_mb": 0,
+                    "gpu_slots": 0,
+                },
+                "sync_back": True,
+                "max_sync_bytes": execution.max_sync_bytes,
+                "bundle_b64": build_worktree_bundle(source, execution.max_bundle_bytes),
+            }
+
+            with patch("salamanda.remote_node_exact_runner.subprocess.Popen") as popen:
+                popen.return_value.pid = 4321
+                status, response = state.submit(payload)
+
+            self.assertEqual(status, 202)
+            self.assertEqual(response["pid"], 4321)
+            args = popen.call_args.args[0]
+            self.assertEqual(args[0], os.sys.executable)
+            self.assertEqual(Path(args[1]).name, "remote_job_runner.py")
+            self.assertNotIn("-m", args)
+
+            job_root = node_root / "jobs" / "exact-runner-test-job"
+            launch = json.loads((job_root / "launch.json").read_text(encoding="utf-8"))
+            request = json.loads((job_root / "request.json").read_text(encoding="utf-8"))
+            self.assertEqual(launch["launch_mode"], "exact-source-file")
+            self.assertEqual(launch["runner_source"], args[1])
+            self.assertEqual(request["runner_source"], args[1])
+            self.assertEqual(request["runner_python"], os.sys.executable)
+
+
+if __name__ == "__main__":
+    unittest.main()
