@@ -81,6 +81,64 @@ def _build_delta(
     return {"changed": changed, "deleted": deleted}, None
 
 
+def _stable_manifest(
+    root: Path,
+    *,
+    settle_seconds: float = 0.05,
+    timeout_seconds: float = 2.0,
+) -> dict[str, dict[str, int | str]]:
+    """Return a manifest after two consecutive identical snapshots.
+
+    Windows child processes, especially short PowerShell helpers, can return
+    control before antivirus/indexing and inherited-handle teardown make the
+    workspace view stable to the parent process.  Hash-based delta is still the
+    authority; this only prevents sampling the directory during that brief
+    transition window.
+    """
+    deadline = time.time() + max(0.0, timeout_seconds)
+    previous = _manifest(root)
+    while time.time() < deadline:
+        time.sleep(max(0.0, settle_seconds))
+        current = _manifest(root)
+        if current == previous:
+            return current
+        previous = current
+    return previous
+
+
+def _build_delta_from_after(
+    root: Path,
+    before: dict[str, dict[str, int | str]],
+    after: dict[str, dict[str, int | str]],
+    max_bytes: int,
+) -> tuple[dict | None, str | None]:
+    changed_paths = [
+        path
+        for path, meta in after.items()
+        if path not in before or before[path].get("sha256") != meta.get("sha256")
+    ]
+    deleted = sorted(set(before) - set(after))
+    changed: list[dict] = []
+    total = 0
+    for rel in sorted(changed_paths):
+        path = root / Path(rel)
+        data = path.read_bytes()
+        total += len(data)
+        if total > max_bytes:
+            return None, (
+                f"changed worktree files exceed max_sync_bytes={max_bytes}; "
+                "store large outputs as node-local artifacts and set sync_back=false"
+            )
+        changed.append(
+            {
+                "path": rel,
+                "mode": int(after[rel]["mode"]),
+                "content_b64": base64.b64encode(data).decode("ascii"),
+            }
+        )
+    return {"changed": changed, "deleted": deleted}, None
+
+
 def _resolve_executable(cwd: Path, argv0: str, env: dict[str, str]) -> str:
     candidate = Path(argv0)
     if candidate.is_absolute():
@@ -97,6 +155,31 @@ def _resolve_executable(cwd: Path, argv0: str, env: dict[str, str]) -> str:
     if not resolved.is_file():
         raise FileNotFoundError(f"remote executable does not exist: {resolved}")
     return str(resolved)
+
+
+def _payload_command(
+    executable: str,
+    argv_tail: list[str],
+    job_dir: Path,
+    cwd: Path,
+) -> str | list[str]:
+    argv = [executable, *argv_tail]
+    if os.name != "nt":
+        return argv
+    command_path = cwd / ".salamanda_payload.cmd"
+    command_path.write_bytes(
+        "\r\n".join(
+            [
+                "@echo off",
+                f'cd /d "{cwd}"',
+                subprocess.list2cmdline(argv),
+                "exit /b %ERRORLEVEL%",
+                "",
+            ]
+        ).encode("utf-8")
+    )
+    comspec = os.environ.get("COMSPEC") or shutil.which("cmd.exe") or "cmd.exe"
+    return [comspec, "/d", "/c", str(command_path)]
 
 
 def _terminate_process(proc: subprocess.Popen) -> None:
@@ -133,7 +216,6 @@ def run(job_dir: Path) -> int:
     stdout_path = job_dir / "stdout.log"
     process_path = job_dir / "process.json"
     payload = json.loads(request_path.read_text(encoding="utf-8"))
-    before = _manifest(workspace)
     cwd = _safe_cwd(workspace, str(payload.get("cwd", ".")))
     argv = payload.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(value, str) and value for value in argv):
@@ -153,45 +235,91 @@ def run(job_dir: Path) -> int:
     env["SALAMANDA_REMOTE_JOB_ID"] = str(payload.get("job_id", ""))
 
     executable = _resolve_executable(cwd, argv[0], env)
+    command = _payload_command(executable, list(argv[1:]), job_dir, cwd)
+    before = _manifest(workspace)
     timeout_seconds = max(1, int(payload.get("timeout_seconds", 3600)))
     started_at = time.time()
     timed_out = False
     creationflags = 0
     start_new_session = os.name != "nt"
-    if os.name == "nt":
-        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-            subprocess, "CREATE_NO_WINDOW", 0
-        )
+    require_workspace_change = bool(payload.get("require_workspace_change", False))
+    max_payload_attempts = max(1, int(payload.get("max_payload_attempts", 3 if require_workspace_change else 1)))
+    after_manifest = before
+    returncode = 1
+    attempts: list[dict[str, object]] = []
 
     with stdout_path.open("ab", buffering=0) as log:
-        proc = subprocess.Popen(
-            [executable, *argv[1:]],
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=start_new_session,
-            creationflags=creationflags,
-        )
-        process_path.write_text(
-            json.dumps({"pid": proc.pid, "started_at": started_at}),
-            encoding="utf-8",
-        )
-        try:
-            returncode = proc.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _terminate_process(proc)
-            returncode = proc.wait()
+        process_payload = {
+            "started_at": started_at,
+            "cwd": str(cwd),
+            "resolved_executable": executable,
+            "argv_requested": [executable, *argv[1:]],
+            "argv_effective": command,
+            "require_workspace_change": require_workspace_change,
+            "max_payload_attempts": max_payload_attempts,
+            "attempts": attempts,
+        }
+        for attempt in range(1, max_payload_attempts + 1):
+            attempt_started_at = time.time()
+            proc = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                shell=False,
+                start_new_session=start_new_session,
+                creationflags=creationflags,
+            )
+            attempt_payload: dict[str, object] = {
+                "attempt": attempt,
+                "pid": proc.pid,
+                "started_at": attempt_started_at,
+            }
+            attempts.append(attempt_payload)
+            process_payload["pid"] = proc.pid
+            process_path.write_text(
+                json.dumps(process_payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            try:
+                returncode = proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process(proc)
+                returncode = proc.wait()
+            attempt_payload["returncode"] = int(returncode)
+            attempt_payload["finished_at"] = time.time()
+            after_manifest = _stable_manifest(workspace) if bool(payload.get("sync_back", True)) else before
+            attempt_payload["workspace_changed"] = after_manifest != before
+            process_payload["returncode"] = int(returncode)
+            process_path.write_text(
+                json.dumps(process_payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            if (
+                not require_workspace_change
+                or timed_out
+                or int(returncode) != 0
+                or after_manifest != before
+                or attempt >= max_payload_attempts
+            ):
+                break
+            log.write(
+                f"\nSalamanda remote runner retrying no-change success "
+                f"attempt {attempt}/{max_payload_attempts}\n".encode("utf-8")
+            )
+            time.sleep(0.2)
 
     finished_at = time.time()
     delta = None
     sync_error = None
     if bool(payload.get("sync_back", True)):
-        delta, sync_error = _build_delta(
+        delta, sync_error = _build_delta_from_after(
             workspace,
             before,
+            after_manifest,
             max(1, int(payload.get("max_sync_bytes", 64 * 1024 * 1024))),
         )
 
@@ -216,6 +344,10 @@ def run(job_dir: Path) -> int:
         "output_tail": output_tail,
         "delta": delta,
         "sync_error": sync_error,
+        "manifest": {
+            "before_count": len(before),
+            "after_count": len(after_manifest or before),
+        },
     }
     tmp = result_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")

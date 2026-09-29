@@ -24,6 +24,13 @@ from .multinode import PROTOCOL_SCHEMA, detect_local_health
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,220}$")
 
 
+def _runner_source() -> Path:
+    runner = Path(__file__).with_name("remote_job_runner.py").resolve()
+    if not runner.is_file():
+        raise RuntimeError(f"remote job runner source is missing: {runner}")
+    return runner
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -82,6 +89,8 @@ def _safe_extract_bundle(bundle_b64: str, destination: Path, max_bytes: int) -> 
 
 
 class NodeAgentState:
+    _SALAMANDA_EXACT_RUNNER_LAUNCH = True
+
     def __init__(self, cfg: Config, node: NodeConfig):
         self.cfg = cfg
         self.node = node
@@ -245,6 +254,8 @@ class NodeAgentState:
                 request_payload["node_id"] = self.node.id
                 request_payload["accepted_at"] = time.time()
                 request_payload["max_log_tail_bytes"] = self.cfg.execution.max_log_tail_bytes
+                request_payload["runner_source"] = str(_runner_source())
+                request_payload["runner_python"] = sys.executable
                 (temp / "request.json").write_text(
                     json.dumps(request_payload, ensure_ascii=False), encoding="utf-8"
                 )
@@ -259,8 +270,9 @@ class NodeAgentState:
                 creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
                     subprocess, "CREATE_NO_WINDOW", 0
                 )
+            runner = _runner_source()
             proc = subprocess.Popen(
-                [sys.executable, "-m", "salamanda.remote_job_runner", str(root)],
+                [sys.executable, str(runner), str(root)],
                 cwd=self.root,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -269,7 +281,16 @@ class NodeAgentState:
                 creationflags=creationflags,
             )
             (root / "launch.json").write_text(
-                json.dumps({"pid": proc.pid, "launched_at": time.time()}),
+                json.dumps(
+                    {
+                        "pid": proc.pid,
+                        "launched_at": time.time(),
+                        "python": sys.executable,
+                        "runner_source": str(runner),
+                        "launch_mode": "exact-source-file",
+                    },
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
             return 202, {

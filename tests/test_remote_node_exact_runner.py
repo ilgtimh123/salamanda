@@ -67,7 +67,7 @@ class ExactRemoteRunnerLaunchTests(unittest.TestCase):
                 "bundle_b64": build_worktree_bundle(source, execution.max_bundle_bytes),
             }
 
-            with patch("salamanda.remote_node_exact_runner.subprocess.Popen") as popen:
+            with patch("salamanda.remote_node.subprocess.Popen") as popen:
                 popen.return_value.pid = 4321
                 status, response = state.submit(payload)
 
