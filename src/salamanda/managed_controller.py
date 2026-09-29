@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 import logging
 import time
 
@@ -55,7 +56,12 @@ class ManagedController(Controller):
     @staticmethod
     def _find_mountpoint(path):
         current = path.resolve()
-        while not current.is_mount():
+        while True:
+            try:
+                if current.is_mount():
+                    break
+            except NotImplementedError:
+                return Path(current.anchor or current)
             parent = current.parent
             if parent == current:
                 break
@@ -65,7 +71,11 @@ class ManagedController(Controller):
     def _assert_workspace_mount(self) -> None:
         mountpoint = self._workspace_mountpoint
         try:
-            if not mountpoint.is_mount():
+            try:
+                mounted = mountpoint.is_mount()
+            except NotImplementedError:
+                mounted = mountpoint == Path(mountpoint.anchor or mountpoint)
+            if not mounted:
                 raise RuntimeError(
                     f"workspace mount disappeared: {mountpoint}; refusing filesystem/state writes"
                 )

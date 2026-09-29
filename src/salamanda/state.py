@@ -279,6 +279,26 @@ class StateDB:
                         """,
                         (conflict, now, repo_id, task_id),
                     )
+                elif row["status"] == "completed":
+                    completed_conflict = (
+                        conflict
+                        + " The previously completed execution remains immutable; "
+                        "the current repository task definition is rejected as a "
+                        "post-completion identity mismatch."
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE task_state
+                        SET last_error=?,
+                            rejection_stage='immutable_identity',
+                            rejection_error_class='SpecHashMismatch',
+                            rejected_at=?,
+                            retriable=0,
+                            updated_at=?
+                        WHERE repo_id=? AND task_id=?
+                        """,
+                        (completed_conflict, now, now, repo_id, task_id),
+                    )
             elif row["spec_hash"] == spec_hash and row["source_sha"] is None and source_sha:
                 self._conn.execute(
                     """

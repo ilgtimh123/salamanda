@@ -13,7 +13,7 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 from salamanda.config import ExecutionConfig, NodeConfig, RuntimeProfile, load_config
-from salamanda.multinode import MultiNodeExecutor, NodeHealth, NodeScheduler
+from salamanda.multinode import MultiNodeExecutor, NodeHealth, NodeScheduler, _normal_os
 from salamanda.remote_node import NodeAgentServer, NodeAgentState
 from salamanda.task import StepSpec
 from salamanda import plan_worker
@@ -302,7 +302,7 @@ class MultiNodeRuntimeIntegrationTests(unittest.TestCase):
             mode="remote-http",
             endpoint="http://127.0.0.1:1",
             token_env=self.token_name,
-            os="linux",
+            os=_normal_os(),
             capabilities=("cpu", "runtime-test"),
             cpu_cores=4,
             ram_mb=16384,
@@ -351,7 +351,7 @@ class MultiNodeRuntimeIntegrationTests(unittest.TestCase):
         profile = RuntimeProfile(
             name="remote-test",
             placement="remote",
-            node_os=("linux",),
+            node_os=(_normal_os(),),
             node_capabilities=("runtime-test",),
             min_cpu_cores=1,
             min_ram_mb=0,
