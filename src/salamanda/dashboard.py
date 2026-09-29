@@ -222,7 +222,7 @@ class DashboardData:
 
     @staticmethod
     def _is_attention(task: dict[str, Any]) -> bool:
-        if task["status"] in {"needs_gpt", "failed", "spec_conflict"}:
+        if task["status"] in {"needs_gpt", "failed", "spec_conflict", "discovery_rejected"}:
             return True
         return any(
             step.get("health_status") in {"STALLED", "UNKNOWN"}
@@ -267,6 +267,7 @@ class DashboardData:
             task for task in tasks
             if any(step.get("health_status") == "STALLED" for step in task.get("steps", []))
         ]
+        rejected = [task for task in tasks if task["status"] == "discovery_rejected"]
 
         repo_rows = []
         for repo_cfg in self.cfg.repos:
@@ -292,6 +293,7 @@ class DashboardData:
                 "stalled": len(stalled),
                 "needs_gpt": statuses["needs_gpt"],
                 "failed": statuses["failed"],
+                "discovery_rejected": len(rejected),
                 "publish_pending": statuses["publish_pending"],
                 "completed": statuses["completed"],
                 "attention": len(attention),
@@ -370,6 +372,22 @@ class DashboardData:
             "running": [compact(t) for t in tasks if t["status"] == "running"],
             "stalled": [compact(t) for t in tasks if any(s.get("health_status") == "STALLED" for s in t.get("steps", []))],
             "needs_gpt": [compact(t) for t in tasks if t["status"] in {"needs_gpt", "spec_conflict"}],
+            "rejected": [
+                {
+                    **compact(t),
+                    "terminal": True,
+                    "classification": "NEVER_DISPATCHED_REJECTED",
+                    "stage": t.get("rejection_stage"),
+                    "error_class": t.get("rejection_error_class"),
+                    "source_path": t.get("source_path"),
+                    "source_sha": t.get("source_sha"),
+                    "spec_hash": t.get("spec_hash"),
+                    "retriable": bool(t.get("retriable")),
+                    "rejected_at": t.get("rejected_at"),
+                }
+                for t in tasks
+                if t["status"] == "discovery_rejected"
+            ],
             "queue": [compact(t) for t in tasks if t["status"] in {"pending", "retry"}][:30],
             "publish_pending": [compact(t) for t in tasks if t["status"] == "publish_pending"],
             "resources": overview["resources"],

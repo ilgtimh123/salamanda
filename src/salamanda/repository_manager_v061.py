@@ -508,6 +508,22 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
                 "the configured/base source branch"
             )
 
+    def validate_task_preflight(self, repo_id: str, repo_root: Path, task_path: Path):
+        """Parse and fully validate a managed task before it can be queued.
+
+        This is the single pre-delegation gate used by controller discovery and
+        by authoring checks. It intentionally reuses the production parser and
+        policy guard instead of approximating task validity with ad hoc scans.
+        """
+        from .policy_guard import validate_managed_task_safety
+        from .task import parse_task
+
+        task = parse_task(task_path)
+        self.validate_task_policy(repo_id, repo_root, task_path, task)
+        if self.policy_required(repo_id):
+            validate_managed_task_safety(task_path, task)
+        return task
+
     @staticmethod
     def _merge_root_policy(existing: str) -> str:
         block = f"{ROOT_MANAGED_START}\n{GPT_POLICY_TEXT.rstrip()}\n{ROOT_MANAGED_END}"
