@@ -6,6 +6,7 @@ from unittest.mock import patch
 import json
 import os
 import tempfile
+import time
 import unittest
 
 from salamanda.config import ExecutionConfig, NodeConfig
@@ -90,6 +91,113 @@ class ExactRemoteRunnerLaunchTests(unittest.TestCase):
     def test_windows_pid_liveness_does_not_use_invalid_os_kill_probe(self):
         self.assertTrue(_pid_alive(os.getpid()))
         self.assertFalse(_pid_alive(999_999_999))
+
+    def test_dead_launcher_waits_for_result_until_timeout_window_expires(self):
+        token_name = "SALAMANDA_EXACT_RUNNER_TEST_TOKEN"
+        os.environ[token_name] = "test-token-value"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            node = NodeConfig(
+                id="win-test",
+                mode="remote-http",
+                endpoint="http://127.0.0.1:8781",
+                token_env=token_name,
+                os="windows",
+                capabilities=("cpu",),
+                cpu_cores=4,
+                ram_mb=8192,
+                reserve_ram_mb=0,
+                work_root=str(root / "node"),
+            )
+            cfg = SimpleNamespace(
+                execution=ExecutionConfig(
+                    nodes=(node,),
+                    max_bundle_bytes=4 * 1024 * 1024,
+                    max_sync_bytes=4 * 1024 * 1024,
+                )
+            )
+            state = NodeAgentState(cfg, node)
+            job_root = state.job_dir("dead-launcher-waiting-result")
+            job_root.mkdir(parents=True)
+            now = time.time()
+            (job_root / "request.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "job_id": "dead-launcher-waiting-result",
+                        "accepted_at": now - 20,
+                        "timeout_seconds": 120,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (job_root / "launch.json").write_text(
+                json.dumps({"pid": 999_999_999, "launched_at": now - 20}),
+                encoding="utf-8",
+            )
+            (job_root / "process.json").write_text(
+                json.dumps({"pid": 999_999_999, "started_at": now - 20}),
+                encoding="utf-8",
+            )
+
+            status = state.job_status("dead-launcher-waiting-result")
+
+            self.assertIsNotNone(status)
+            self.assertEqual(status["status"], "running")
+            self.assertEqual(status["detail"], "waiting for remote runner result")
+
+    def test_dead_launcher_becomes_lost_after_timeout_window_expires(self):
+        token_name = "SALAMANDA_EXACT_RUNNER_TEST_TOKEN"
+        os.environ[token_name] = "test-token-value"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            node = NodeConfig(
+                id="win-test",
+                mode="remote-http",
+                endpoint="http://127.0.0.1:8781",
+                token_env=token_name,
+                os="windows",
+                capabilities=("cpu",),
+                cpu_cores=4,
+                ram_mb=8192,
+                reserve_ram_mb=0,
+                work_root=str(root / "node"),
+            )
+            cfg = SimpleNamespace(
+                execution=ExecutionConfig(
+                    nodes=(node,),
+                    max_bundle_bytes=4 * 1024 * 1024,
+                    max_sync_bytes=4 * 1024 * 1024,
+                )
+            )
+            state = NodeAgentState(cfg, node)
+            job_root = state.job_dir("dead-launcher-expired")
+            job_root.mkdir(parents=True)
+            now = time.time()
+            (job_root / "request.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "job_id": "dead-launcher-expired",
+                        "accepted_at": now - 200,
+                        "timeout_seconds": 30,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (job_root / "launch.json").write_text(
+                json.dumps({"pid": 999_999_999, "launched_at": now - 200}),
+                encoding="utf-8",
+            )
+            (job_root / "process.json").write_text(
+                json.dumps({"pid": 999_999_999, "started_at": now - 200}),
+                encoding="utf-8",
+            )
+
+            status = state.job_status("dead-launcher-expired")
+
+            self.assertIsNotNone(status)
+            self.assertEqual(status["status"], "lost")
 
 
 if __name__ == "__main__":

@@ -66,6 +66,13 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _path_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _safe_extract_bundle(bundle_b64: str, destination: Path, max_bytes: int) -> None:
     try:
         raw = base64.b64decode(bundle_b64, validate=True)
@@ -176,6 +183,24 @@ class NodeAgentState:
                 "job_id": job_id,
                 "node_id": self.node.id,
                 "pid": pid or None,
+            }
+        timeout_seconds = max(1, int(request.get("timeout_seconds") or 3600))
+        latest_activity = max(
+            launched_at,
+            float(request.get("accepted_at") or 0),
+            _path_mtime(root / "process.json"),
+            _path_mtime(root / "stdout.log"),
+        )
+        wait_until = launched_at + timeout_seconds + 30
+        if time.time() < wait_until:
+            return {
+                "schema": 1,
+                "status": "running",
+                "job_id": job_id,
+                "node_id": self.node.id,
+                "pid": pid or None,
+                "detail": "waiting for remote runner result",
+                "last_activity_at": latest_activity or None,
             }
         return {
             "schema": 1,
