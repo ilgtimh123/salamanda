@@ -10,7 +10,7 @@ import unittest
 
 from salamanda.config import ExecutionConfig, NodeConfig
 from salamanda.multinode import build_worktree_bundle
-from salamanda.remote_node import NodeAgentState
+from salamanda.remote_node import NodeAgentState, _pid_alive
 
 
 class ExactRemoteRunnerLaunchTests(unittest.TestCase):
@@ -85,6 +85,11 @@ class ExactRemoteRunnerLaunchTests(unittest.TestCase):
             self.assertEqual(launch["runner_source"], args[1])
             self.assertEqual(request["runner_source"], args[1])
             self.assertEqual(request["runner_python"], os.sys.executable)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PID liveness uses WinAPI")
+    def test_windows_pid_liveness_does_not_use_invalid_os_kill_probe(self):
+        self.assertTrue(_pid_alive(os.getpid()))
+        self.assertFalse(_pid_alive(999_999_999))
 
 
 if __name__ == "__main__":
