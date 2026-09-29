@@ -105,6 +105,27 @@ class RemoteJobRunnerDeltaTests(unittest.TestCase):
         self.assertEqual(changed["seed.txt"], b"\xef\xbb\xbfseed-child\r\n")
         self.assertEqual(changed["new-child.txt"], b"\xef\xbb\xbfnew-child\r\n")
 
+    @unittest.skipUnless(os.name == "nt", "Windows command-line launcher required")
+    def test_runner_preserves_multiline_python_c_argument_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = Path(td) / "delta-multiline-python"
+            job_dir.mkdir()
+            code = "\n".join(
+                [
+                    "from pathlib import Path",
+                    "Path('seed.txt').write_text('seed-multiline', encoding='utf-8')",
+                    "Path('new-multiline.txt').write_text('new-multiline', encoding='utf-8')",
+                ]
+            )
+            _write_job(job_dir, [sys.executable, "-c", code])
+
+            self.assertEqual(remote_job_runner.run(job_dir), 0)
+            result = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
+            changed = _changed(result)
+
+        self.assertEqual(changed["seed.txt"], b"seed-multiline")
+        self.assertEqual(changed["new-multiline.txt"], b"new-multiline")
+
 
 if __name__ == "__main__":
     unittest.main()

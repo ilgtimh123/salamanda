@@ -166,20 +166,22 @@ def _payload_command(
     argv = [executable, *argv_tail]
     if os.name != "nt":
         return argv
-    command_path = cwd / ".salamanda_payload.cmd"
-    command_path.write_bytes(
-        "\r\n".join(
+    launcher_path = cwd / ".salamanda_payload_launcher.py"
+    launcher_path.write_text(
+        "\n".join(
             [
-                "@echo off",
-                f'cd /d "{cwd}"',
-                subprocess.list2cmdline(argv),
-                "exit /b %ERRORLEVEL%",
+                "import json",
+                "import subprocess",
+                "import sys",
+                f"argv = json.loads({json.dumps(json.dumps(argv))})",
+                "raise SystemExit(subprocess.run(argv).returncode)",
                 "",
             ]
-        ).encode("utf-8")
+        ),
+        encoding="utf-8",
+        newline="\n",
     )
-    comspec = os.environ.get("COMSPEC") or shutil.which("cmd.exe") or "cmd.exe"
-    return [comspec, "/d", "/c", str(command_path)]
+    return [sys.executable, str(launcher_path)]
 
 
 def _terminate_process(proc: subprocess.Popen) -> None:
