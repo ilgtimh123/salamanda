@@ -21,3 +21,12 @@ from .remote_output_guard import install as _install_remote_output_guard
 
 _install_remote_output_guard()
 del _install_remote_output_guard
+
+# Bind persistent node-agent child jobs to the exact remote_job_runner.py source
+# imported beside remote_node.py. This removes a second, ambiguous `-m`
+# resolution step on Windows and records the runner source/python in job
+# provenance.
+from .remote_node_exact_runner import install as _install_remote_node_exact_runner
+
+_install_remote_node_exact_runner()
+del _install_remote_node_exact_runner
