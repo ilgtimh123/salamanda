@@ -93,11 +93,13 @@ class RepositoryRegistry(_RepositoryRegistryV061):
     def _write_policy_files(self, root: Path, migration_base_sha: str | None = None) -> None:
         managed_policy = root / POLICY_RELATIVE_PATH
         managed_policy.parent.mkdir(parents=True, exist_ok=True)
-        managed_policy.write_text(GPT_POLICY_TEXT, encoding="utf-8")
+        with managed_policy.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(GPT_POLICY_TEXT)
 
         detail = root / SALAMANDA_DETAIL_PATH
         detail.parent.mkdir(parents=True, exist_ok=True)
-        detail.write_text(SALAMANDA_DETAIL_TEXT, encoding="utf-8")
+        with detail.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(SALAMANDA_DETAIL_TEXT)
 
         migration_base = str(migration_base_sha or "").strip().lower()
         if migration_base and not _SHA_RE.fullmatch(migration_base):
@@ -144,7 +146,7 @@ class RepositoryRegistry(_RepositoryRegistryV061):
                 "sha256": self.policy_hash,
                 "salamanda_detail_sha256": self.detail_hash,
             }
-        actual_policy = sha256(policy_path.read_bytes()).hexdigest()
+        actual_policy = self._canonical_text_hash(policy_path)
         if actual_policy != self.policy_hash:
             return {
                 "status": "outdated",
@@ -161,7 +163,7 @@ class RepositoryRegistry(_RepositoryRegistryV061):
                 "actual_sha256": actual_policy,
                 "salamanda_detail_sha256": self.detail_hash,
             }
-        actual_detail = sha256(detail_path.read_bytes()).hexdigest()
+        actual_detail = self._canonical_text_hash(detail_path)
         if actual_detail != self.detail_hash:
             return {
                 "status": "detail-outdated",

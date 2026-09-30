@@ -451,7 +451,7 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
         policy = repo_root / POLICY_RELATIVE_PATH
         if not policy.is_file():
             return {"status": "missing", "version": POLICY_VERSION, "sha256": self.policy_hash}
-        actual = sha256(policy.read_bytes()).hexdigest()
+        actual = self._canonical_text_hash(policy)
         if actual != self.policy_hash:
             return {
                 "status": "outdated",

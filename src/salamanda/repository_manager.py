@@ -134,6 +134,11 @@ class RepositoryRegistry:
         return sha256(GPT_POLICY_TEXT.encode("utf-8")).hexdigest()
 
     @staticmethod
+    def _canonical_text_hash(path: Path) -> str:
+        text = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        return sha256(text.encode("utf-8")).hexdigest()
+
+    @staticmethod
     def normalize_url(value: str) -> str:
         value = value.strip()
         if not value:
@@ -387,7 +392,7 @@ class RepositoryRegistry:
         policy = repo_root / POLICY_RELATIVE_PATH
         if not policy.is_file():
             return {"status": "missing", "version": POLICY_VERSION, "sha256": self.policy_hash}
-        actual = sha256(policy.read_bytes()).hexdigest()
+        actual = self._canonical_text_hash(policy)
         return {
             "status": "current" if actual == self.policy_hash else "outdated",
             "version": POLICY_VERSION,

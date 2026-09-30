@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -287,7 +288,7 @@ class HealthStateTests(unittest.TestCase):
                 reopened.close()
 
 
-@unittest.skipUnless(subprocess.run(["which", "git"], stdout=subprocess.DEVNULL).returncode == 0, "git required")
+@unittest.skipUnless(shutil.which("git") is not None, "git required")
 class StatusPublicationTests(unittest.TestCase):
     def test_status_is_published_to_dedicated_branch(self):
         with tempfile.TemporaryDirectory() as td:
