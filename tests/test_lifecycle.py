@@ -104,6 +104,37 @@ class LifecyclePublicationTests(unittest.TestCase):
             finally:
                 state.close()
 
+    def test_scan_validation_does_not_downgrade_terminal_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = StateDB(root / "state.sqlite3")
+            try:
+                state.upsert_discovered(
+                    "demo",
+                    "TASK-LIFE",
+                    "hash",
+                    "agent/TASK-LIFE",
+                    source_sha="a" * 40,
+                )
+                state.mark_needs_gpt("demo", "TASK-LIFE", "payload import failed")
+                cfg, repo_cfg, task = self._objects(root)
+                repo = _FakeRepo()
+                publish_task_lifecycle_status(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    repo=repo,
+                    task=task,
+                    state=state,
+                    stage="VALIDATED",
+                    detail="managed task parsed and policy preflight accepted",
+                )
+                lifecycle = state.get_lifecycle("demo", "TASK-LIFE")
+                self.assertEqual(lifecycle["lifecycle_stage"], "EXECUTION_FAILED")
+                self.assertEqual(lifecycle["lifecycle_detail"], "payload import failed")
+                self.assertEqual(repo.calls, [])
+            finally:
+                state.close()
+
 
 if __name__ == "__main__":
     unittest.main()

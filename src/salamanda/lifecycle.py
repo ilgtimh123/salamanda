@@ -8,8 +8,34 @@ from .state import StateDB
 from .task import TaskSpec
 
 
+_EARLY_SCAN_STAGES = {"DISCOVERED", "VALIDATED"}
+_NON_EARLY_STAGES = {
+    "QUEUED",
+    "RESOURCE_WAIT",
+    "DISPATCHED",
+    "REMOTE_RECEIVED",
+    "RUNNING",
+    "SYNCING",
+    "EVALUATING",
+    "PUBLISH_PENDING",
+    "RETRY_WAIT",
+    "COMPLETED",
+    "EXECUTION_FAILED",
+    "DISCOVERY_REJECTED",
+    "STATUS_PUBLICATION_FAILED",
+}
+_EARLY_TASK_STATUSES = {"pending", "retry", "waiting_input"}
+
+
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _is_scan_downgrade(previous: dict | None, stage: str, task_status: str) -> bool:
+    if previous is None or stage not in _EARLY_SCAN_STAGES:
+        return False
+    previous_stage = str(previous.get("lifecycle_stage") or "")
+    return previous_stage in _NON_EARLY_STAGES and task_status not in _EARLY_TASK_STATUSES
 
 
 def publish_task_lifecycle_status(
@@ -32,7 +58,11 @@ def publish_task_lifecycle_status(
     "controller knows more, but status publication is currently blind".
     """
 
+    task_row = state.get_task(repo_cfg.id, task.id)
+    effective_task_status = task_status or task_row.status
     previous = state.get_lifecycle(repo_cfg.id, task.id)
+    if _is_scan_downgrade(previous, stage, effective_task_status):
+        return
     if (
         previous
         and previous.get("lifecycle_stage") == stage
@@ -42,14 +72,13 @@ def publish_task_lifecycle_status(
         return
 
     state.mark_lifecycle(repo_cfg.id, task.id, stage, detail)
-    task_row = state.get_task(repo_cfg.id, task.id)
     payload = {
         "schema": 1,
         "kind": "salamanda_task_lifecycle",
         "task_id": task.id,
         "task_hash": task.spec_hash,
         "repo_id": repo_cfg.id,
-        "task_status": task_status or task_row.status,
+        "task_status": effective_task_status,
         "lifecycle_stage": stage,
         "lifecycle_detail": detail,
         "execution_backend": cfg.execution.backend,

@@ -72,6 +72,7 @@ def build_environment(
     profile: RuntimeProfile,
     env_extra: dict[str, str],
     base: dict[str, str] | None = None,
+    worktree: Path | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     if profile.path_prepend:
@@ -80,7 +81,22 @@ def build_environment(
     env.update(dict(profile.environment))
     env.update(_read_env_file(profile.env_file))
     env.update(env_extra)
+    add_workspace_pythonpath(env, worktree)
     return env
+
+
+def add_workspace_pythonpath(env: dict[str, str], worktree: Path | None) -> None:
+    if worktree is None:
+        return
+    src = (worktree / "src").resolve()
+    if not src.is_dir():
+        return
+    src_text = str(src)
+    current = env.get("PYTHONPATH", "")
+    parts = [part for part in current.split(os.pathsep) if part] if current else []
+    if src_text in parts:
+        return
+    env["PYTHONPATH"] = os.pathsep.join([src_text, *parts])
 
 
 def preflight_step(
@@ -168,7 +184,7 @@ class DirectExecutor:
             raise ExecutionLost("direct executor cannot re-attach to a prior process")
         cwd = _safe_cwd(worktree, step.cwd)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        env = build_environment(profile, env_extra)
+        env = build_environment(profile, env_extra, worktree=worktree)
 
         started = time.time()
         timed_out = False

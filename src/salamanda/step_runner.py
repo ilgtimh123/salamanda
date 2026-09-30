@@ -42,6 +42,17 @@ def _read_env_file(path: str | None) -> dict[str, str]:
     return values
 
 
+def _add_workspace_pythonpath(env: dict[str, str], worktree: Path) -> None:
+    src = (worktree / "src").resolve()
+    if not src.is_dir():
+        return
+    src_text = str(src)
+    current = env.get("PYTHONPATH", "")
+    parts = [part for part in current.split(os.pathsep) if part] if current else []
+    if src_text not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([src_text, *parts])
+
+
 def _atomic_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -91,6 +102,7 @@ def main() -> int:
         str(k): str(v)
         for k, v in (spec.get("env_extra") or {}).items()
     })
+    _add_workspace_pythonpath(env, worktree)
 
     started = _utcnow()
     proc = subprocess.Popen(

@@ -25,6 +25,17 @@ def _safe_cwd(workspace: Path, relative: str) -> Path:
     return cwd
 
 
+def _add_workspace_pythonpath(env: dict[str, str], workspace: Path) -> None:
+    src = (workspace / "src").resolve()
+    if not src.is_dir():
+        return
+    src_text = str(src)
+    current = env.get("PYTHONPATH", "")
+    parts = [part for part in current.split(os.pathsep) if part] if current else []
+    if src_text not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([src_text, *parts])
+
+
 def _manifest(root: Path) -> dict[str, dict[str, int | str]]:
     result: dict[str, dict[str, int | str]] = {}
     for path in sorted(root.rglob("*")):
@@ -233,6 +244,7 @@ def run(job_dir: Path) -> int:
     if not isinstance(supplied_env, dict):
         raise ValueError("remote environment must be an object")
     env.update({str(key): str(value) for key, value in supplied_env.items()})
+    _add_workspace_pythonpath(env, workspace)
     env["SALAMANDA_NODE_ID"] = str(payload.get("node_id", ""))
     env["SALAMANDA_REMOTE_JOB_ID"] = str(payload.get("job_id", ""))
 

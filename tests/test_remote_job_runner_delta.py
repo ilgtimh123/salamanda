@@ -81,6 +81,29 @@ class RemoteJobRunnerDeltaTests(unittest.TestCase):
         self.assertEqual(changed["seed.txt"], b"seed-v1")
         self.assertEqual(changed["new.txt"], b"new-v1")
 
+    def test_runner_prepends_workspace_src_to_pythonpath(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = Path(td) / "src-layout-import"
+            job_dir.mkdir()
+            _write_job(
+                job_dir,
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; import demo_pkg; "
+                    "Path('import.txt').write_text(demo_pkg.VALUE, encoding='utf-8')",
+                ],
+            )
+            package = job_dir / "workspace" / "src" / "demo_pkg"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("VALUE = 'remote-src'\n", encoding="utf-8")
+
+            self.assertEqual(remote_job_runner.run(job_dir), 0)
+            result = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
+            changed = _changed(result)
+
+        self.assertEqual(changed["import.txt"], b"remote-src")
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows PowerShell required")
     def test_runner_delta_includes_child_powershell_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
