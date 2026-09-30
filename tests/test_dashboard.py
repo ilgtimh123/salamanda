@@ -67,6 +67,19 @@ class DashboardTests(unittest.TestCase):
                 state.upsert_discovered("demo", "TASK-3", "hash3", "agent/TASK-3", 50, "c" * 40)
                 state.sync_steps("demo", "TASK-3", ("publish",))
                 state.mark_publish_pending("demo", "TASK-3", "network", retry_after=600)
+                state.upsert_discovered("demo", "TASK-5", "hash5", "agent/TASK-5", 50, "e" * 40)
+                state.mark_lifecycle(
+                    "demo",
+                    "TASK-5",
+                    "RESOURCE_WAIT",
+                    "resource group 'gpu-heavy' is at capacity",
+                )
+                state.mark_status_publication_failed(
+                    "demo",
+                    "TASK-5",
+                    "GitError",
+                    "status push failed",
+                )
                 state.mark_discovery_rejected(
                     "demo",
                     "TASK-4",
@@ -84,6 +97,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(overview["counts"]["running"], 1)
                 self.assertEqual(overview["counts"]["stalled"], 1)
                 self.assertEqual(overview["counts"]["discovery_rejected"], 1)
+                self.assertEqual(overview["counts"]["status_publication_failed"], 1)
                 self.assertTrue(any(t["task_id"] == "TASK-1" for t in overview["attention"]))
 
                 summary = data.gpt_summary()
@@ -97,6 +111,16 @@ class DashboardTests(unittest.TestCase):
                 self.assertTrue(summary["rejected"][0]["terminal"])
                 self.assertEqual(summary["rejected"][0]["stage"], "policy_validation")
                 self.assertFalse(summary["rejected"][0]["retriable"])
+                self.assertEqual(summary["telemetry_failures"][0]["task"], "TASK-5")
+                self.assertEqual(
+                    summary["telemetry_failures"][0]["classification"],
+                    "STATUS_PUBLICATION_FAILED",
+                )
+                self.assertEqual(summary["resource_wait"][0]["task"], "TASK-5")
+                self.assertEqual(
+                    summary["resource_wait"][0]["classification"],
+                    "RESOURCE_WAIT",
+                )
                 queued_or_running = {
                     item["task"]
                     for bucket in ("queue", "running", "publish_pending")

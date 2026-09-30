@@ -299,10 +299,20 @@ class HealthMonitor:
         if self.publish_callback is not None and (force_publish or status_changed or due):
             try:
                 self.publish_callback(snapshot)
+                self.state.clear_status_publication_error(
+                    self.repo_id,
+                    self.task_id,
+                )
                 self._last_publish_monotonic = now_mono
                 self._last_published_health = snapshot.health_status
                 (self.attempt_root / "status_publish_error.txt").unlink(missing_ok=True)
             except Exception as exc:
+                self.state.mark_status_publication_failed(
+                    self.repo_id,
+                    self.task_id,
+                    type(exc).__name__,
+                    str(exc),
+                )
                 (self.attempt_root / "status_publish_error.txt").write_text(
                     f"{type(exc).__name__}: {exc}\n",
                     encoding="utf-8",

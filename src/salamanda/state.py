@@ -109,6 +109,19 @@ class StateDB:
                     value TEXT NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS task_lifecycle (
+                    repo_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    lifecycle_stage TEXT NOT NULL,
+                    lifecycle_detail TEXT,
+                    lifecycle_updated_at REAL NOT NULL,
+                    status_publication_status TEXT,
+                    status_publication_error_class TEXT,
+                    status_publication_error TEXT,
+                    status_publication_failed_at REAL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (repo_id, task_id)
+                );
                 """
             )
             columns = {
@@ -368,7 +381,147 @@ class StateDB:
                     now,
                 ),
             )
+            self._mark_lifecycle_unlocked(
+                repo_id,
+                task_id,
+                "DISCOVERY_REJECTED",
+                error_message,
+                now,
+            )
             return self.get_task(repo_id, task_id)
+
+    def mark_lifecycle(
+        self,
+        repo_id: str,
+        task_id: str,
+        stage: str,
+        detail: str | None = None,
+    ) -> None:
+        with self._lock, self._conn:
+            self._mark_lifecycle_unlocked(repo_id, task_id, stage, detail, time.time())
+
+    def _mark_lifecycle_unlocked(
+        self,
+        repo_id: str,
+        task_id: str,
+        stage: str,
+        detail: str | None,
+        now: float,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO task_lifecycle(
+                repo_id,task_id,lifecycle_stage,lifecycle_detail,
+                lifecycle_updated_at,status_publication_status,
+                status_publication_error_class,status_publication_error,
+                status_publication_failed_at,updated_at
+            )
+            VALUES(?,?,?,?,?,NULL,NULL,NULL,NULL,?)
+            ON CONFLICT(repo_id,task_id) DO UPDATE SET
+                lifecycle_stage=excluded.lifecycle_stage,
+                lifecycle_detail=excluded.lifecycle_detail,
+                lifecycle_updated_at=excluded.lifecycle_updated_at,
+                updated_at=excluded.updated_at
+            """,
+            (
+                repo_id,
+                task_id,
+                stage,
+                detail[-20000:] if detail else None,
+                now,
+                now,
+            ),
+        )
+
+    def _mark_status_publication_failed_unlocked(
+        self,
+        repo_id: str,
+        task_id: str,
+        error_class: str,
+        error_message: str,
+        now: float,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO task_lifecycle(
+                repo_id,task_id,lifecycle_stage,lifecycle_detail,
+                lifecycle_updated_at,status_publication_status,
+                status_publication_error_class,status_publication_error,
+                status_publication_failed_at,updated_at
+            )
+            VALUES(?,?,'STATUS_PUBLICATION_FAILED',NULL,?,'failed',?,?,?,?)
+            ON CONFLICT(repo_id,task_id) DO UPDATE SET
+                status_publication_status='failed',
+                status_publication_error_class=excluded.status_publication_error_class,
+                status_publication_error=excluded.status_publication_error,
+                status_publication_failed_at=excluded.status_publication_failed_at,
+                updated_at=excluded.updated_at
+            """,
+            (
+                repo_id,
+                task_id,
+                now,
+                error_class,
+                error_message[-20000:],
+                now,
+                now,
+            ),
+        )
+
+    def _clear_status_publication_error_unlocked(
+        self,
+        repo_id: str,
+        task_id: str,
+        now: float,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO task_lifecycle(
+                repo_id,task_id,lifecycle_stage,lifecycle_detail,
+                lifecycle_updated_at,status_publication_status,
+                status_publication_error_class,status_publication_error,
+                status_publication_failed_at,updated_at
+            )
+            VALUES(?,?,'STATUS_PUBLISHED',NULL,?,'ok',NULL,NULL,NULL,?)
+            ON CONFLICT(repo_id,task_id) DO UPDATE SET
+                status_publication_status='ok',
+                status_publication_error_class=NULL,
+                status_publication_error=NULL,
+                status_publication_failed_at=NULL,
+                updated_at=excluded.updated_at
+            """,
+            (repo_id, task_id, now, now),
+        )
+
+    def mark_status_publication_failed(
+        self,
+        repo_id: str,
+        task_id: str,
+        error_class: str,
+        error_message: str,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._mark_status_publication_failed_unlocked(
+                repo_id, task_id, error_class, error_message, now
+            )
+
+    def clear_status_publication_error(self, repo_id: str, task_id: str) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._clear_status_publication_error_unlocked(repo_id, task_id, now)
+
+    def get_lifecycle(self, repo_id: str, task_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT *
+                FROM task_lifecycle
+                WHERE repo_id=? AND task_id=?
+                """,
+                (repo_id, task_id),
+            ).fetchone()
+            return None if row is None else dict(row)
 
     def sync_steps(self, repo_id: str, task_id: str, step_ids: tuple[str, ...]) -> None:
         now = time.time()
@@ -544,6 +697,7 @@ class StateDB:
             )
             if cur.rowcount != 1:
                 return None
+            self._mark_lifecycle_unlocked(repo_id, task_id, "QUEUED", None, time.time())
             return next_attempt
 
     def has_running_step(self, repo_id: str, task_id: str) -> bool:
@@ -592,6 +746,7 @@ class StateDB:
                     task_id,
                 ),
             )
+            self._mark_lifecycle_unlocked(repo_id, task_id, "RESOURCE_WAIT", reason, now)
 
     def mark_completed(self, repo_id: str, task_id: str, branch: str) -> None:
         with self._lock, self._conn:
@@ -600,6 +755,7 @@ class StateDB:
                    WHERE repo_id=? AND task_id=?""",
                 (branch, time.time(), repo_id, task_id),
             )
+            self._mark_lifecycle_unlocked(repo_id, task_id, "COMPLETED", branch, time.time())
 
     def mark_failed(self, repo_id: str, task_id: str, error: str, retry_after: int | None) -> None:
         status = "retry" if retry_after is not None else "failed"
@@ -609,6 +765,13 @@ class StateDB:
                 """UPDATE task_state SET status=?,last_error=?,next_retry_at=?,updated_at=?
                    WHERE repo_id=? AND task_id=?""",
                 (status, error[-20000:], next_retry, time.time(), repo_id, task_id),
+            )
+            self._mark_lifecycle_unlocked(
+                repo_id,
+                task_id,
+                "EXECUTION_FAILED" if status == "failed" else "RETRY_WAIT",
+                error,
+                time.time(),
             )
 
     def mark_publish_pending(
@@ -633,6 +796,7 @@ class StateDB:
                     task_id,
                 ),
             )
+            self._mark_lifecycle_unlocked(repo_id, task_id, "PUBLISH_PENDING", error, time.time())
 
     def mark_needs_gpt(self, repo_id: str, task_id: str, error: str) -> None:
         with self._lock, self._conn:
@@ -644,6 +808,7 @@ class StateDB:
                 """,
                 (error[-20000:], time.time(), repo_id, task_id),
             )
+            self._mark_lifecycle_unlocked(repo_id, task_id, "EXECUTION_FAILED", error, time.time())
 
     def mark_step_running(
         self,
@@ -666,6 +831,7 @@ class StateDB:
                 """,
                 (attempts, unit_name, now, now, repo_id, task_id, step_id),
             )
+            self._mark_lifecycle_unlocked(repo_id, task_id, "RUNNING", f"step={step_id}", now)
             return attempts
 
     def mark_step_pending(
@@ -850,8 +1016,20 @@ class StateDB:
             repos = [dict(r) for r in self._conn.execute("SELECT * FROM repo_state ORDER BY repo_id")]
             tasks = [dict(r) for r in self._conn.execute("SELECT * FROM task_state ORDER BY updated_at DESC")]
             steps = [dict(r) for r in self._conn.execute("SELECT * FROM step_state ORDER BY updated_at DESC")]
+            lifecycles = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM task_lifecycle ORDER BY updated_at DESC"
+                )
+            ]
             controls = {
                 str(r["key"]): str(r["value"])
                 for r in self._conn.execute("SELECT key,value FROM control_state ORDER BY key")
             }
-            return {"repos": repos, "tasks": tasks, "steps": steps, "controls": controls}
+            return {
+                "repos": repos,
+                "tasks": tasks,
+                "steps": steps,
+                "lifecycles": lifecycles,
+                "controls": controls,
+            }

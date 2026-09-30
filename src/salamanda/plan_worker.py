@@ -9,6 +9,7 @@ from .evaluation import EvaluationReport, render_summary, run_evaluators
 from .executor import ExecutionLost, build_executor, preflight_step
 from .gitops import GitRepo
 from .health import HealthMonitor
+from .lifecycle import publish_task_lifecycle_status
 from .outbox import Publication, ResultOutbox
 from .resource import ResourceManager
 from .state import StateDB
@@ -219,8 +220,6 @@ def _publish_terminal_live_status(
     final_status: str,
     result_branch: str,
 ) -> None:
-    if not any(step.health is not None for step in task.steps):
-        return
     steps = _step_payload(state, repo_cfg.id, task.id)
     health_rows = [row for row in steps if row.get("health") is not None]
     health = health_rows[-1]["health"] if health_rows else None
@@ -231,6 +230,11 @@ def _publish_terminal_live_status(
         "task_hash": task.spec_hash,
         "repo_id": repo_cfg.id,
         "task_status": final_status,
+        "lifecycle_stage": (
+            "COMPLETED"
+            if final_status in {"completed", "completed_with_warnings"}
+            else "EXECUTION_FAILED"
+        ),
         "execution_backend": cfg.execution.backend,
         "result_branch": result_branch,
         "status_branch": f"status/{task.id}",
@@ -253,13 +257,51 @@ def _publish_terminal_live_status(
             task_row.source_sha or task.base_branch or repo_cfg.branch,
             cfg.controller.workspace_root / "status" / repo_cfg.id,
         )
+        state.clear_status_publication_error(repo_cfg.id, task.id)
         error_path.unlink(missing_ok=True)
     except Exception as exc:
+        state.mark_status_publication_failed(
+            repo_cfg.id,
+            task.id,
+            type(exc).__name__,
+            str(exc),
+        )
         error_path.parent.mkdir(parents=True, exist_ok=True)
         error_path.write_text(
             f"{type(exc).__name__}: {exc}\n",
             encoding="utf-8",
         )
+
+
+def _publish_lifecycle(
+    *,
+    cfg: Config,
+    repo_cfg: RepoConfig,
+    repo: GitRepo,
+    task: TaskSpec,
+    state: StateDB,
+    stage: str,
+    detail: str | None = None,
+    step_id: str | None = None,
+    attempt: int | None = None,
+) -> None:
+    if not hasattr(cfg, "controller") or not hasattr(cfg.controller, "workspace_root"):
+        state.mark_lifecycle(repo_cfg.id, task.id, stage, detail)
+        return
+    if not hasattr(repo, "publish_status"):
+        state.mark_lifecycle(repo_cfg.id, task.id, stage, detail)
+        return
+    publish_task_lifecycle_status(
+        cfg=cfg,
+        repo_cfg=repo_cfg,
+        repo=repo,
+        task=task,
+        state=state,
+        stage=stage,
+        detail=detail,
+        step_id=step_id,
+        attempt=attempt,
+    )
 
 
 def _stage_publication(
@@ -516,8 +558,26 @@ def execute_plan_task(
             error=error,
             branch=branch,
         )
+    _publish_lifecycle(
+        cfg=cfg,
+        repo_cfg=repo_cfg,
+        repo=repo,
+        task=task,
+        state=state,
+        stage="VALIDATED",
+        detail="worktree prepared and task snapshot loaded",
+    )
 
     if task_row.status == "publish_pending":
+        _publish_lifecycle(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            repo=repo,
+            task=task,
+            state=state,
+            stage="PUBLISH_PENDING",
+            detail="resuming durable result publication",
+        )
         return _publish_staged(
             cfg=cfg,
             repo_cfg=repo_cfg,
@@ -794,6 +854,20 @@ def execute_plan_task(
                             "is at capacity"
                         ),
                     )
+                    _publish_lifecycle(
+                        cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        repo=repo,
+                        task=task,
+                        state=state,
+                        stage="RESOURCE_WAIT",
+                        detail=(
+                            f"resource group {step.resource_group!r} "
+                            "is at capacity"
+                        ),
+                        step_id=step.id,
+                        attempt=step_attempt,
+                    )
                     return WorkResult(
                         completed=False,
                         error=(
@@ -835,6 +909,28 @@ def execute_plan_task(
                         )
                         raise
 
+                _publish_lifecycle(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    repo=repo,
+                    task=task,
+                    state=state,
+                    stage="DISPATCHED",
+                    detail=f"step {step.id} acquired resource {step.resource_group}",
+                    step_id=step.id,
+                    attempt=step_attempt,
+                )
+                _publish_lifecycle(
+                    cfg=cfg,
+                    repo_cfg=repo_cfg,
+                    repo=repo,
+                    task=task,
+                    state=state,
+                    stage="RUNNING",
+                    detail=f"step {step.id} starting",
+                    step_id=step.id,
+                    attempt=step_attempt,
+                )
                 timeout_minutes = (
                     step.timeout_minutes
                     or task.timeout_minutes
@@ -849,6 +945,7 @@ def execute_plan_task(
                             "task_hash": task.spec_hash,
                             "repo_id": repo_cfg.id,
                             "task_status": "running",
+                            "lifecycle_stage": "RUNNING",
                             "execution_backend": cfg.execution.backend,
                             "result_branch": branch,
                             "status_branch": f"status/{task.id}",
@@ -1195,6 +1292,15 @@ def execute_plan_task(
                 f"local_artifact={validation_dir}"
             )
 
+        _publish_lifecycle(
+            cfg=cfg,
+            repo_cfg=repo_cfg,
+            repo=repo,
+            task=task,
+            state=state,
+            stage="EVALUATING",
+            detail="running task evaluators",
+        )
         evaluation_report = run_evaluators(
             worktree,
             task.evaluators,
@@ -1237,10 +1343,8 @@ def execute_plan_task(
             "completed_at": _utcnow(),
             "branch": branch,
             "base_branch": base_branch,
-        "source_sha": task_row.source_sha,
-            "status_branch": (
-                f"status/{task.id}" if any(step.health is not None for step in task.steps) else None
-            ),
+            "source_sha": task_row.source_sha,
+            "status_branch": f"status/{task.id}",
             "changed_paths": changed,
             "steps": steps,
             "tests": list(task.test_commands),

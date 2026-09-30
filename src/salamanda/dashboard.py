@@ -184,10 +184,22 @@ class DashboardData:
         steps_by_task: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for row in raw["steps"]:
             steps_by_task[(row["repo_id"], row["task_id"])].append(self._decorate_step(row))
+        lifecycle_by_task = {
+            (row["repo_id"], row["task_id"]): row
+            for row in raw.get("lifecycles", [])
+        }
 
         tasks: list[dict[str, Any]] = []
         for row in raw["tasks"]:
             item = dict(row)
+            lifecycle = lifecycle_by_task.get((row["repo_id"], row["task_id"]), {})
+            item["lifecycle_stage"] = lifecycle.get("lifecycle_stage")
+            item["lifecycle_detail"] = lifecycle.get("lifecycle_detail")
+            item["lifecycle_updated_at"] = lifecycle.get("lifecycle_updated_at")
+            item["status_publication_status"] = lifecycle.get("status_publication_status")
+            item["status_publication_error_class"] = lifecycle.get("status_publication_error_class")
+            item["status_publication_error"] = lifecycle.get("status_publication_error")
+            item["status_publication_failed_at"] = lifecycle.get("status_publication_failed_at")
             steps = steps_by_task.get((row["repo_id"], row["task_id"]), [])
             item["steps"] = steps
             item["updated_human"] = _age(row.get("updated_at"))
@@ -223,6 +235,8 @@ class DashboardData:
     @staticmethod
     def _is_attention(task: dict[str, Any]) -> bool:
         if task.get("rejection_stage") == "immutable_identity":
+            return True
+        if task.get("status_publication_status") == "failed":
             return True
         if task["status"] in {"needs_gpt", "failed", "spec_conflict", "discovery_rejected"}:
             return True
@@ -273,6 +287,9 @@ class DashboardData:
         identity_conflicts = [
             task for task in tasks if task.get("rejection_stage") == "immutable_identity"
         ]
+        telemetry_failures = [
+            task for task in tasks if task.get("status_publication_status") == "failed"
+        ]
 
         repo_rows = []
         for repo_cfg in self.cfg.repos:
@@ -300,6 +317,7 @@ class DashboardData:
                 "failed": statuses["failed"],
                 "discovery_rejected": len(rejected),
                 "immutable_identity_conflict": len(identity_conflicts),
+                "status_publication_failed": len(telemetry_failures),
                 "publish_pending": statuses["publish_pending"],
                 "completed": statuses["completed"],
                 "attention": len(attention),
@@ -361,6 +379,13 @@ class DashboardData:
                 "percent": task.get("percent"),
                 "phase": task.get("phase"),
                 "reason": task.get("health_reason") or task.get("last_error"),
+                "lifecycle_stage": task.get("lifecycle_stage"),
+                "lifecycle_detail": task.get("lifecycle_detail"),
+                "lifecycle_updated_at": task.get("lifecycle_updated_at"),
+                "status_publication_status": task.get("status_publication_status"),
+                "status_publication_error_class": task.get("status_publication_error_class"),
+                "status_publication_error": task.get("status_publication_error"),
+                "status_publication_failed_at": task.get("status_publication_failed_at"),
                 "updated": task.get("updated_at"),
             }
 
@@ -412,6 +437,24 @@ class DashboardData:
             ],
             "queue": [compact(t) for t in tasks if t["status"] in {"pending", "retry"}][:30],
             "publish_pending": [compact(t) for t in tasks if t["status"] == "publish_pending"],
+            "telemetry_failures": [
+                {
+                    **compact(t),
+                    "classification": "STATUS_PUBLICATION_FAILED",
+                    "terminal": False,
+                }
+                for t in tasks
+                if t.get("status_publication_status") == "failed"
+            ],
+            "resource_wait": [
+                {
+                    **compact(t),
+                    "classification": "RESOURCE_WAIT",
+                    "terminal": False,
+                }
+                for t in tasks
+                if t.get("lifecycle_stage") == "RESOURCE_WAIT"
+            ],
             "resources": overview["resources"],
         }
 

@@ -14,6 +14,7 @@ else:
 
 from .config import Config, RepoConfig
 from .gitops import GitRepo
+from .lifecycle import publish_task_lifecycle_status
 from .plan_worker import execute_plan_task
 from .resource import ResourceManager
 from .state import StateDB
@@ -308,6 +309,15 @@ class Controller:
                     if claimed is None:
                         continue
                     attempt = claimed
+                    publish_task_lifecycle_status(
+                        cfg=self.cfg,
+                        repo_cfg=rr.cfg,
+                        repo=rr.git,
+                        task=task,
+                        state=self.state,
+                        stage="QUEUED",
+                        detail="task claimed by controller scheduler",
+                    )
 
                 try:
                     if task.steps:
@@ -346,6 +356,15 @@ class Controller:
                 self.active[key] = fut
                 self.active_repos.add(row.repo_id)
                 capacity -= 1
+                publish_task_lifecycle_status(
+                    cfg=self.cfg,
+                    repo_cfg=rr.cfg,
+                    repo=rr.git,
+                    task=task,
+                    state=self.state,
+                    stage="DISPATCHED",
+                    detail="task submitted to controller worker pool",
+                )
                 log.info(
                     "dispatched repo=%s task=%s mode=%s",
                     row.repo_id,

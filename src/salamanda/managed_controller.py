@@ -7,6 +7,7 @@ import time
 
 from .controller import Controller, RepoRuntime
 from .environment_audit import audit_task_environment
+from .lifecycle import publish_task_lifecycle_status
 from .managed_state import ManagedStateDB
 from .repository_manager_v061 import RepositoryRegistry, SafeGitRepo
 from .task import parse_task
@@ -300,6 +301,15 @@ class ManagedController(Controller):
                     waiting_input += int(bool(audit.get("blockers")))
                     warning_count += int(audit.get("warning_count", 0))
                     self._task_specs[(rr.cfg.id, task.id)] = task
+                    publish_task_lifecycle_status(
+                        cfg=self.cfg,
+                        repo_cfg=rr.cfg,
+                        repo=rr.git,
+                        task=task,
+                        state=self.state,
+                        stage="VALIDATED",
+                        detail="managed task parsed and policy preflight accepted",
+                    )
                     accepted += 1
                 except Exception as exc:
                     if task is None:

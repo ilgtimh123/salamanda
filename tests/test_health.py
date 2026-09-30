@@ -227,6 +227,55 @@ class HealthStateTests(unittest.TestCase):
             finally:
                 state.close()
 
+    def test_monitor_persists_status_publication_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worktree = root / "worktree"
+            worktree.mkdir()
+            progress = worktree / "runtime" / "progress.json"
+            progress.parent.mkdir()
+            progress.write_text(
+                json.dumps({"processed": 1, "total": 2}),
+                encoding="utf-8",
+            )
+
+            state = StateDB(root / "state.sqlite3")
+            try:
+                state.upsert_discovered("r", "TASK-PUBFAIL", "hash", "agent/TASK-PUBFAIL")
+                state.sync_steps("r", "TASK-PUBFAIL", ("scan",))
+                state.claim_task("r", "TASK-PUBFAIL", 2)
+                state.mark_step_running("r", "TASK-PUBFAIL", "scan")
+                row = state.get_step("r", "TASK-PUBFAIL", "scan")
+
+                def fail_publish(_snapshot):
+                    raise RuntimeError("status branch push failed")
+
+                monitor = HealthMonitor(
+                    worktree=worktree,
+                    spec=spec(stale_after_seconds=300),
+                    state=state,
+                    repo_id="r",
+                    task_id="TASK-PUBFAIL",
+                    step_id="scan",
+                    attempt_root=root / "artifacts",
+                    started_at=row.started_at or 0,
+                    publish_callback=fail_publish,
+                )
+                monitor.poll_once()
+
+                lifecycle = state.get_lifecycle("r", "TASK-PUBFAIL")
+                self.assertEqual(lifecycle["status_publication_status"], "failed")
+                self.assertEqual(lifecycle["status_publication_error_class"], "RuntimeError")
+                self.assertIn("status branch push failed", lifecycle["status_publication_error"])
+                self.assertIn(
+                    "RuntimeError",
+                    (root / "artifacts" / "status_publish_error.txt").read_text(
+                        encoding="utf-8"
+                    ),
+                )
+            finally:
+                state.close()
+
 
     def test_restart_preserves_progress_stale_timer_and_does_not_change_execution_state(self):
         with tempfile.TemporaryDirectory() as td:

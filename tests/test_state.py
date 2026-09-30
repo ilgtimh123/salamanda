@@ -117,6 +117,35 @@ class StateTests(unittest.TestCase):
                 row = db.get_task("r", "TASK-C")
                 self.assertEqual(row.status, "running")
                 self.assertEqual(row.attempts, 1)
+                self.assertEqual(
+                    db.get_lifecycle("r", "TASK-C")["lifecycle_stage"],
+                    "QUEUED",
+                )
+            finally:
+                db.close()
+
+    def test_lifecycle_and_status_publication_failure_are_durable(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered("r", "TASK-LIFE", "aaa", "agent/TASK-LIFE")
+                db.mark_lifecycle("r", "TASK-LIFE", "DISPATCHED", "worker submitted")
+                db.mark_status_publication_failed(
+                    "r",
+                    "TASK-LIFE",
+                    "RuntimeError",
+                    "push rejected",
+                )
+                lifecycle = db.get_lifecycle("r", "TASK-LIFE")
+                self.assertEqual(lifecycle["lifecycle_stage"], "DISPATCHED")
+                self.assertEqual(lifecycle["status_publication_status"], "failed")
+                self.assertEqual(lifecycle["status_publication_error_class"], "RuntimeError")
+                self.assertIn("push rejected", lifecycle["status_publication_error"])
+
+                db.clear_status_publication_error("r", "TASK-LIFE")
+                cleared = db.get_lifecycle("r", "TASK-LIFE")
+                self.assertEqual(cleared["status_publication_status"], "ok")
+                self.assertIsNone(cleared["status_publication_error"])
             finally:
                 db.close()
 
