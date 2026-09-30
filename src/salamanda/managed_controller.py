@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 import logging
 import time
 
 from .controller import Controller, RepoRuntime
 from .environment_audit import audit_task_environment
 from .managed_state import ManagedStateDB
-from .policy_guard import validate_managed_task_safety
 from .repository_manager_v061 import RepositoryRegistry, SafeGitRepo
 from .task import parse_task
 
@@ -56,7 +56,12 @@ class ManagedController(Controller):
     @staticmethod
     def _find_mountpoint(path):
         current = path.resolve()
-        while not current.is_mount():
+        while True:
+            try:
+                if current.is_mount():
+                    break
+            except NotImplementedError:
+                return Path(current.anchor or current)
             parent = current.parent
             if parent == current:
                 break
@@ -66,7 +71,11 @@ class ManagedController(Controller):
     def _assert_workspace_mount(self) -> None:
         mountpoint = self._workspace_mountpoint
         try:
-            if not mountpoint.is_mount():
+            try:
+                mounted = mountpoint.is_mount()
+            except NotImplementedError:
+                mounted = mountpoint == Path(mountpoint.anchor or mountpoint)
+            if not mounted:
                 raise RuntimeError(
                     f"workspace mount disappeared: {mountpoint}; refusing filesystem/state writes"
                 )
@@ -255,12 +264,13 @@ class ManagedController(Controller):
                 self._assert_workspace_mount()
                 task = None
                 try:
-                    task = parse_task(path)
+                    task = self.registry.validate_task_preflight(
+                        rr.cfg.id,
+                        rr.git.root,
+                        path,
+                    )
                     if not task.is_pending:
                         continue
-                    self.registry.validate_task_policy(rr.cfg.id, rr.git.root, path, task)
-                    if self.registry.policy_required(rr.cfg.id):
-                        validate_managed_task_safety(path, task)
                     row = self.state.upsert_discovered(
                         rr.cfg.id,
                         task.id,
@@ -268,6 +278,7 @@ class ManagedController(Controller):
                         task.result_branch,
                         task.priority,
                         sha,
+                        str(path.relative_to(rr.git.root)).replace("\\", "/"),
                     )
                     if row.spec_hash != task.spec_hash:
                         message = (
@@ -291,28 +302,44 @@ class ManagedController(Controller):
                     self._task_specs[(rr.cfg.id, task.id)] = task
                     accepted += 1
                 except Exception as exc:
+                    if task is None:
+                        try:
+                            parsed = parse_task(path)
+                            if parsed.is_pending:
+                                task = parsed
+                        except Exception:
+                            task = None
                     rejected += 1
                     message = f"rejected task {path.name}: {type(exc).__name__}: {exc}"
                     rejected_messages.append(message)
                     log.error("%s: %s", rr.cfg.id, message)
 
-                    # A repo can be adopted into policy enforcement while an
-                    # older unmanaged task is already queued in memory. Never
-                    # let that stale snapshot bypass the newly-active policy.
-                    if task is not None and self.registry.policy_required(rr.cfg.id):
+                    # If the task identity parsed, persist the rejection as a
+                    # terminal discovery state. Downstream automation can then
+                    # distinguish NEVER_DISPATCHED_REJECTED from a real
+                    # execution that is still waiting for results.
+                    if task is not None:
                         key = (rr.cfg.id, task.id)
                         self._task_specs.pop(key, None)
                         try:
-                            current = self.state.get_task(*key)
-                        except KeyError:
-                            current = None
-                        if current is not None and current.status in {"pending", "retry", "waiting_input"}:
-                            self.state.mark_needs_gpt(
-                                rr.cfg.id,
-                                task.id,
-                                "task rejected by active managed policy; create a new task ID after fixing the policy acknowledgement: "
-                                + str(exc),
-                            )
+                            relative = str(path.relative_to(rr.git.root)).replace("\\", "/")
+                        except ValueError:
+                            relative = str(path)
+                        self.state.mark_discovery_rejected(
+                            rr.cfg.id,
+                            task.id,
+                            task.spec_hash,
+                            source_sha=sha,
+                            source_path=relative,
+                            branch=task.result_branch,
+                            priority=task.priority,
+                            stage="policy_validation"
+                            if self.registry.policy_required(rr.cfg.id)
+                            else "discovery",
+                            error_class=type(exc).__name__,
+                            error_message=str(exc),
+                            retriable=False,
+                        )
 
             repo_error = None
             if rejected_messages:

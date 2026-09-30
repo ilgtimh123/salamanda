@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-import fcntl
 import logging
+import os
 import threading
 import time
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from .config import Config, RepoConfig
 from .gitops import GitRepo
@@ -18,6 +23,28 @@ from .worker import execute_task
 
 
 log = logging.getLogger("salamanda")
+
+
+def _lock_file(fileobj) -> None:
+    if os.name == "nt":
+        fileobj.seek(0)
+        try:
+            msvcrt.locking(fileobj.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise BlockingIOError(str(exc)) from exc
+        return
+    fcntl.flock(fileobj.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_file(fileobj) -> None:
+    if os.name == "nt":
+        fileobj.seek(0)
+        try:
+            msvcrt.locking(fileobj.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        return
+    fcntl.flock(fileobj.fileno(), fcntl.LOCK_UN)
 
 
 @dataclass
@@ -34,10 +61,7 @@ class Controller:
         root.mkdir(parents=True, exist_ok=True)
         self._process_lock_file = (root / "controller.lock").open("a+")
         try:
-            fcntl.flock(
-                self._process_lock_file.fileno(),
-                fcntl.LOCK_EX | fcntl.LOCK_NB,
-            )
+            _lock_file(self._process_lock_file)
         except BlockingIOError as exc:
             self._process_lock_file.close()
             raise RuntimeError(
@@ -145,7 +169,7 @@ class Controller:
         self.pool.shutdown(wait=True, cancel_futures=False)
         self.state.close()
         try:
-            fcntl.flock(self._process_lock_file.fileno(), fcntl.LOCK_UN)
+            _unlock_file(self._process_lock_file)
         finally:
             self._process_lock_file.close()
 

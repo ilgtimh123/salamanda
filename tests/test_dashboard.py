@@ -13,11 +13,12 @@ from salamanda.webapp import _control_request_allowed, create_app
 class DashboardTests(unittest.TestCase):
     def _config(self, root: Path):
         path = root / "config.toml"
+        workspace = (root / "workspace").as_posix()
         path.write_text(
             textwrap.dedent(
                 f"""\
                 [controller]
-                workspace_root = "{root / 'workspace'}"
+                workspace_root = "{workspace}"
 
                 [execution]
                 backend = "direct"
@@ -66,15 +67,42 @@ class DashboardTests(unittest.TestCase):
                 state.upsert_discovered("demo", "TASK-3", "hash3", "agent/TASK-3", 50, "c" * 40)
                 state.sync_steps("demo", "TASK-3", ("publish",))
                 state.mark_publish_pending("demo", "TASK-3", "network", retry_after=600)
+                state.mark_discovery_rejected(
+                    "demo",
+                    "TASK-4",
+                    "hash4",
+                    source_sha="d" * 40,
+                    source_path=".agent/tasks/TASK-4.md",
+                    branch="agent/TASK-4",
+                    stage="policy_validation",
+                    error_class="ValueError",
+                    error_message="destructive command detected",
+                    retriable=False,
+                )
 
                 overview = data.overview()
                 self.assertEqual(overview["counts"]["running"], 1)
                 self.assertEqual(overview["counts"]["stalled"], 1)
+                self.assertEqual(overview["counts"]["discovery_rejected"], 1)
                 self.assertTrue(any(t["task_id"] == "TASK-1" for t in overview["attention"]))
 
                 summary = data.gpt_summary()
                 self.assertEqual(summary["stalled"][0]["task"], "TASK-1")
                 self.assertEqual(summary["stalled"][0]["percent"], 50.0)
+                self.assertEqual(summary["rejected"][0]["task"], "TASK-4")
+                self.assertEqual(
+                    summary["rejected"][0]["classification"],
+                    "NEVER_DISPATCHED_REJECTED",
+                )
+                self.assertTrue(summary["rejected"][0]["terminal"])
+                self.assertEqual(summary["rejected"][0]["stage"], "policy_validation")
+                self.assertFalse(summary["rejected"][0]["retriable"])
+                queued_or_running = {
+                    item["task"]
+                    for bucket in ("queue", "running", "publish_pending")
+                    for item in summary[bucket]
+                }
+                self.assertNotIn("TASK-4", queued_or_running)
 
                 data.pause_scheduler(True)
                 self.assertTrue(state.is_scheduler_paused())

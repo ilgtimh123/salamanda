@@ -66,7 +66,12 @@ def _control_request_allowed(headers: Mapping[str, str]) -> bool:
 
 def _find_mountpoint(path: Path) -> Path:
     current = path.resolve()
-    while not current.is_mount():
+    while True:
+        try:
+            if current.is_mount():
+                break
+        except NotImplementedError:
+            return Path(current.anchor or current)
         parent = current.parent
         if parent == current:
             break
@@ -76,7 +81,11 @@ def _find_mountpoint(path: Path) -> Path:
 
 def _assert_workspace_mount(mountpoint: Path, expected_device: int) -> None:
     try:
-        if not mountpoint.is_mount():
+        try:
+            mounted = mountpoint.is_mount()
+        except NotImplementedError:
+            mounted = mountpoint == Path(mountpoint.anchor or mountpoint)
+        if not mounted:
             raise RuntimeError(
                 f"workspace mount disappeared: {mountpoint}; refusing dashboard state access"
             )

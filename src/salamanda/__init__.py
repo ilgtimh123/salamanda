@@ -30,3 +30,11 @@ from .remote_node_exact_runner import install as _install_remote_node_exact_runn
 
 _install_remote_node_exact_runner()
 del _install_remote_node_exact_runner
+
+# Preserve fail-closed semantics for legacy host-loss evidence and managed-policy
+# adoption after a task was already admitted. This is additive to the exact
+# runner/output guards above and is exercised by the full integration suite.
+from .regression_guards import install as _install_regression_guards
+
+_install_regression_guards()
+del _install_regression_guards

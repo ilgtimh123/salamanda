@@ -5,11 +5,24 @@ from unittest.mock import patch
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
+import types
 import unittest
 
 from fastapi.testclient import TestClient
+
+if "fcntl" not in sys.modules:
+    try:
+        import fcntl  # noqa: F401
+    except ModuleNotFoundError:
+        fcntl_stub = types.ModuleType("fcntl")
+        fcntl_stub.LOCK_EX = 2
+        fcntl_stub.LOCK_NB = 4
+        fcntl_stub.LOCK_UN = 8
+        fcntl_stub.flock = lambda _fd, _flags: None
+        sys.modules["fcntl"] = fcntl_stub
 
 from salamanda.config import (
     AgentConfig,
@@ -48,6 +61,73 @@ def make_cfg(root: Path, repos: tuple[RepoConfig, ...] = ()) -> Config:
 
 
 class RepositoryRegistryHardeningTests(unittest.TestCase):
+    def _init_git_repo(self, root: Path) -> None:
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Salamanda Test"], cwd=root, check=True)
+
+    def _install_policy(self, root: Path, registry: RepositoryRegistry) -> None:
+        policy = root / POLICY_RELATIVE_PATH
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        with policy.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(GPT_POLICY_TEXT)
+        (root / POLICY_META_PATH).write_text(
+            json.dumps(
+                {
+                    "rule": POLICY_NAME,
+                    "version": POLICY_VERSION,
+                    "sha256": registry.policy_hash,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _write_authoring_task(self, root: Path, registry: RepositoryRegistry, *, destructive: bool) -> Path:
+        task_path = root / ".agent" / "tasks" / "TASK-AUTHOR-001.md"
+        task_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = (
+            '["python3", "-c", "from pathlib import Path; Path(\'out.zip\').unlink(missing_ok=True)"]'
+            if destructive
+            else '["python3", "-c", "print(1)"]'
+        )
+        task_path.write_text(
+            f'''+++
+id = "TASK-AUTHOR-001"
+status = "pending"
+base_branch = "main"
+result_branch = "agent/TASK-AUTHOR-001"
+allowed_paths = ["reports/TASK-AUTHOR-001/**"]
+timeout_minutes = 5
+commit_message = "test: authored task"
+
+[policy]
+rule = "{POLICY_NAME}"
+version = {POLICY_VERSION}
+sha256 = "{registry.policy_hash}"
+acknowledged = true
+
+[[steps]]
+id = "run"
+argv = {argv}
+cwd = "."
+resource_group = "default"
+timeout_minutes = 2
+idempotent = true
+max_attempts = 1
+success_exit_codes = [0]
+
+[[evaluators]]
+id = "proof"
+type = "file_exists"
+severity = "error"
+path = "reports/TASK-AUTHOR-001/proof.json"
++++
+Authoring preflight regression task.
+''',
+            encoding="utf-8",
+        )
+        return task_path
+
     def test_rejects_bad_poll_glob_and_branch(self):
         with tempfile.TemporaryDirectory() as tmp:
             registry = RepositoryRegistry(Path(tmp))
@@ -109,6 +189,65 @@ class RepositoryRegistryHardeningTests(unittest.TestCase):
                 "https://github.com/example/old.git",
             )
 
+    def test_authoring_preflight_blocks_invalid_task_before_git_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self._init_git_repo(root)
+            registry = RepositoryRegistry(Path(tmp) / "workspace")
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/demo.git",
+                branch="main",
+                enforce_policy=True,
+                install_policy=True,
+            )
+            self._install_policy(root, registry)
+            task_path = self._write_authoring_task(root, registry, destructive=True)
+
+            with self.assertRaisesRegex(ValueError, "destructive command"):
+                registry.commit_managed_task("demo", root, task_path, push=False)
+
+            status = subprocess.run(
+                ["git", "status", "--short", "--", ".agent/tasks/TASK-AUTHOR-001.md"],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(status.stdout, "?? .agent/tasks/TASK-AUTHOR-001.md\n")
+            self.assertFalse((root / ".git" / "refs" / "heads" / "main").exists())
+
+    def test_authoring_preflight_commits_valid_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self._init_git_repo(root)
+            registry = RepositoryRegistry(Path(tmp) / "workspace")
+            registry.upsert(
+                repo_id="demo",
+                url="https://github.com/example/demo.git",
+                branch="main",
+                enforce_policy=True,
+                install_policy=True,
+            )
+            self._install_policy(root, registry)
+            task_path = self._write_authoring_task(root, registry, destructive=False)
+
+            result = registry.commit_managed_task("demo", root, task_path, push=False)
+
+            self.assertTrue(result["changed"])
+            self.assertEqual(result["task_id"], "TASK-AUTHOR-001")
+            committed = subprocess.run(
+                ["git", "show", "--name-only", "--format=%s", "HEAD"],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout
+            self.assertIn("task: delegate TASK-AUTHOR-001", committed)
+            self.assertIn(".agent/tasks/TASK-AUTHOR-001.md", committed)
+
     def test_root_policy_block_preserves_user_content_and_is_idempotent(self):
         original = "# Project rules\n\nKeep this user-owned rule.\n"
         merged = RepositoryRegistry._merge_root_policy(original)
@@ -124,7 +263,8 @@ class RepositoryRegistryHardeningTests(unittest.TestCase):
             registry = RepositoryRegistry(root)
             policy = root / POLICY_RELATIVE_PATH
             policy.parent.mkdir(parents=True)
-            policy.write_text(GPT_POLICY_TEXT, encoding="utf-8")
+            with policy.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(GPT_POLICY_TEXT)
             self.assertEqual(registry.policy_status(root)["status"], "metadata-missing")
 
             meta = root / POLICY_META_PATH

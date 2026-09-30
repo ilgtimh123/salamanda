@@ -54,6 +54,45 @@ class StateTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_completed_task_identity_mismatch_is_durable_but_not_runnable(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = StateDB(Path(td) / "state.db")
+            try:
+                db.upsert_discovered(
+                    "r",
+                    "TASK-DONE",
+                    "original",
+                    "agent/TASK-DONE",
+                    source_sha="a" * 40,
+                    source_path=".agent/tasks/TASK-DONE.md",
+                )
+                db.sync_steps("r", "TASK-DONE", ("one",))
+                db.mark_completed("r", "TASK-DONE", "agent/TASK-DONE")
+
+                row = db.upsert_discovered(
+                    "r",
+                    "TASK-DONE",
+                    "modified",
+                    "agent/TASK-DONE",
+                    source_sha="b" * 40,
+                    source_path=".agent/tasks/TASK-DONE.md",
+                )
+
+                self.assertEqual(row.status, "completed")
+                self.assertEqual(row.spec_hash, "original")
+                self.assertEqual(row.rejection_stage, "immutable_identity")
+                self.assertEqual(row.rejection_error_class, "SpecHashMismatch")
+                self.assertEqual(row.retriable, 0)
+                self.assertIn("post-completion identity mismatch", row.last_error or "")
+                self.assertEqual(db.list_ready(3), [])
+                self.assertIsNone(db.claim_task("r", "TASK-DONE", 3))
+                self.assertEqual(
+                    [step.step_id for step in db.list_steps("r", "TASK-DONE")],
+                    ["one"],
+                )
+            finally:
+                db.close()
+
     def test_recover_running_after_restart(self):
         with tempfile.TemporaryDirectory() as td:
             db = StateDB(Path(td) / "state.db")

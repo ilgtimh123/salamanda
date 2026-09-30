@@ -508,6 +508,74 @@ class RepositoryRegistry(_BaseRepositoryRegistry):
                 "the configured/base source branch"
             )
 
+    def validate_task_preflight(self, repo_id: str, repo_root: Path, task_path: Path):
+        """Parse and fully validate a managed task before it can be queued.
+
+        This is the single pre-delegation gate used by controller discovery and
+        by authoring checks. It intentionally reuses the production parser and
+        policy guard instead of approximating task validity with ad hoc scans.
+        """
+        from .policy_guard import validate_managed_task_safety
+        from .task import parse_task
+
+        task = parse_task(task_path)
+        self.validate_task_policy(repo_id, repo_root, task_path, task)
+        if self.policy_required(repo_id):
+            validate_managed_task_safety(task_path, task)
+        return task
+
+    def commit_managed_task(
+        self,
+        repo_id: str,
+        repo_root: Path,
+        task_path: Path,
+        *,
+        message: str | None = None,
+        push: bool = True,
+    ) -> dict[str, str | bool]:
+        """Validate, commit, and optionally push an authored managed task.
+
+        This is the pre-delegation authoring entrypoint for `.agent/tasks/*.md`.
+        It runs the same parser, policy validator, and managed safety guard used
+        by controller discovery before any `git add`, commit, or push can make
+        the task runnable by another controller.
+        """
+        root = Path(repo_root)
+        path = Path(task_path)
+        if not path.is_absolute():
+            path = root / path
+        path = path.resolve()
+        root_resolved = root.resolve()
+        if root_resolved != path and root_resolved not in path.parents:
+            raise ValueError(f"task path escapes repository root: {path}")
+        rel = path.relative_to(root_resolved).as_posix()
+        if not rel.startswith(".agent/tasks/") or not rel.endswith(".md"):
+            raise ValueError("managed task authoring is limited to .agent/tasks/*.md")
+
+        task = self.validate_task_preflight(repo_id, root_resolved, path)
+        self._run(["git", "add", "--", rel], cwd=root_resolved)
+        changed = subprocess.run(
+            ["git", "diff", "--cached", "--quiet", "--", rel],
+            cwd=root_resolved,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode != 0
+        if not changed:
+            commit = self._run(["git", "rev-parse", "HEAD"], cwd=root_resolved).strip()
+            return {"changed": False, "commit": commit, "pushed": False, "task_id": task.id}
+
+        self._run(
+            ["git", "commit", "-m", message or f"task: delegate {task.id}"],
+            cwd=root_resolved,
+            timeout=180,
+        )
+        commit = self._run(["git", "rev-parse", "HEAD"], cwd=root_resolved).strip()
+        if push:
+            repo = self.effective().get(repo_id)
+            branch = repo.branch if repo is not None else task.base_branch
+            self._run(["git", "push", "origin", f"HEAD:{branch}"], cwd=root_resolved, timeout=600)
+        return {"changed": True, "commit": commit, "pushed": bool(push), "task_id": task.id}
+
     @staticmethod
     def _merge_root_policy(existing: str) -> str:
         block = f"{ROOT_MANAGED_START}\n{GPT_POLICY_TEXT.rstrip()}\n{ROOT_MANAGED_END}"

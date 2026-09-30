@@ -13,12 +13,17 @@ class TaskRow:
     task_id: str
     spec_hash: str
     source_sha: str | None
+    source_path: str | None
     status: str
     priority: int
     attempts: int
     next_retry_at: float
     branch: str | None
     last_error: str | None
+    rejection_stage: str | None
+    rejection_error_class: str | None
+    rejected_at: float | None
+    retriable: int
 
 
 @dataclass(frozen=True)
@@ -65,12 +70,17 @@ class StateDB:
                     task_id TEXT NOT NULL,
                     spec_hash TEXT NOT NULL,
                     source_sha TEXT,
+                    source_path TEXT,
                     status TEXT NOT NULL,
                     priority INTEGER NOT NULL DEFAULT 50,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     next_retry_at REAL NOT NULL DEFAULT 0,
                     branch TEXT,
                     last_error TEXT,
+                    rejection_stage TEXT,
+                    rejection_error_class TEXT,
+                    rejected_at REAL,
+                    retriable INTEGER NOT NULL DEFAULT 1,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (repo_id, task_id)
                 );
@@ -109,10 +119,18 @@ class StateDB:
                 self._conn.execute(
                     "ALTER TABLE task_state ADD COLUMN priority INTEGER NOT NULL DEFAULT 50"
                 )
-            if "source_sha" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE task_state ADD COLUMN source_sha TEXT"
-                )
+            for name, sql_type in (
+                ("source_sha", "TEXT"),
+                ("source_path", "TEXT"),
+                ("rejection_stage", "TEXT"),
+                ("rejection_error_class", "TEXT"),
+                ("rejected_at", "REAL"),
+                ("retriable", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if name not in columns:
+                    self._conn.execute(
+                        f"ALTER TABLE task_state ADD COLUMN {name} {sql_type}"
+                    )
             step_columns = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(step_state)")
@@ -185,6 +203,7 @@ class StateDB:
         branch: str,
         priority: int = 50,
         source_sha: str | None = None,
+        source_path: str | None = None,
     ) -> TaskRow:
         now = time.time()
         with self._lock, self._conn:
@@ -195,19 +214,42 @@ class StateDB:
                 self._conn.execute(
                     """
                     INSERT INTO task_state(
-                        repo_id,task_id,spec_hash,source_sha,status,priority,attempts,
-                        next_retry_at,branch,last_error,updated_at
+                        repo_id,task_id,spec_hash,source_sha,source_path,status,priority,attempts,
+                        next_retry_at,branch,last_error,rejection_stage,rejection_error_class,
+                        rejected_at,retriable,updated_at
                     )
-                    VALUES(?,?,?,?,'pending',?,0,0,?,NULL,?)
+                    VALUES(?,?,?,?,?,'pending',?,0,0,?,NULL,NULL,NULL,NULL,1,?)
                     """,
                     (
                         repo_id,
                         task_id,
                         spec_hash,
                         source_sha,
+                        source_path,
                         int(priority),
                         branch,
                         now,
+                    ),
+                )
+            elif row["status"] == "discovery_rejected":
+                self._conn.execute(
+                    """
+                    UPDATE task_state
+                    SET spec_hash=?,source_sha=?,source_path=?,status='pending',
+                        priority=?,attempts=0,next_retry_at=0,branch=?,last_error=NULL,
+                        rejection_stage=NULL,rejection_error_class=NULL,rejected_at=NULL,
+                        retriable=1,updated_at=?
+                    WHERE repo_id=? AND task_id=?
+                    """,
+                    (
+                        spec_hash,
+                        source_sha,
+                        source_path,
+                        int(priority),
+                        branch,
+                        now,
+                        repo_id,
+                        task_id,
                     ),
                 )
             elif row["spec_hash"] != spec_hash:
@@ -237,15 +279,95 @@ class StateDB:
                         """,
                         (conflict, now, repo_id, task_id),
                     )
+                elif row["status"] == "completed":
+                    completed_conflict = (
+                        conflict
+                        + " The previously completed execution remains immutable; "
+                        "the current repository task definition is rejected as a "
+                        "post-completion identity mismatch."
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE task_state
+                        SET last_error=?,
+                            rejection_stage='immutable_identity',
+                            rejection_error_class='SpecHashMismatch',
+                            rejected_at=?,
+                            retriable=0,
+                            updated_at=?
+                        WHERE repo_id=? AND task_id=?
+                        """,
+                        (completed_conflict, now, now, repo_id, task_id),
+                    )
             elif row["spec_hash"] == spec_hash and row["source_sha"] is None and source_sha:
                 self._conn.execute(
                     """
                     UPDATE task_state
-                    SET source_sha=?,updated_at=?
+                    SET source_sha=?,source_path=COALESCE(source_path,?),updated_at=?
                     WHERE repo_id=? AND task_id=?
                     """,
-                    (source_sha, now, repo_id, task_id),
+                    (source_sha, source_path, now, repo_id, task_id),
                 )
+            return self.get_task(repo_id, task_id)
+
+    def mark_discovery_rejected(
+        self,
+        repo_id: str,
+        task_id: str,
+        spec_hash: str,
+        *,
+        source_sha: str | None,
+        source_path: str | None,
+        branch: str | None,
+        priority: int = 50,
+        stage: str = "discovery",
+        error_class: str,
+        error_message: str,
+        retriable: bool = False,
+    ) -> TaskRow:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO task_state(
+                    repo_id,task_id,spec_hash,source_sha,source_path,status,priority,
+                    attempts,next_retry_at,branch,last_error,rejection_stage,
+                    rejection_error_class,rejected_at,retriable,updated_at
+                )
+                VALUES(?,?,?,?,?,'discovery_rejected',?,0,0,?,?,?,?,?,?,?)
+                ON CONFLICT(repo_id,task_id) DO UPDATE SET
+                    spec_hash=excluded.spec_hash,
+                    source_sha=excluded.source_sha,
+                    source_path=excluded.source_path,
+                    status='discovery_rejected',
+                    priority=excluded.priority,
+                    attempts=0,
+                    next_retry_at=0,
+                    branch=excluded.branch,
+                    last_error=excluded.last_error,
+                    rejection_stage=excluded.rejection_stage,
+                    rejection_error_class=excluded.rejection_error_class,
+                    rejected_at=excluded.rejected_at,
+                    retriable=excluded.retriable,
+                    updated_at=excluded.updated_at
+                WHERE task_state.status NOT IN ('running','publish_pending','completed')
+                """,
+                (
+                    repo_id,
+                    task_id,
+                    spec_hash,
+                    source_sha,
+                    source_path,
+                    int(priority),
+                    branch,
+                    error_message[-20000:],
+                    stage,
+                    error_class,
+                    now,
+                    1 if retriable else 0,
+                    now,
+                ),
+            )
             return self.get_task(repo_id, task_id)
 
     def sync_steps(self, repo_id: str, task_id: str, step_ids: tuple[str, ...]) -> None:
@@ -311,8 +433,9 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT repo_id,task_id,spec_hash,source_sha,status,priority,attempts,
-                       next_retry_at,branch,last_error
+                SELECT repo_id,task_id,spec_hash,source_sha,source_path,status,priority,attempts,
+                       next_retry_at,branch,last_error,rejection_stage,rejection_error_class,
+                       rejected_at,retriable
                 FROM task_state
                 WHERE status IN ('pending','retry') AND attempts < ? AND next_retry_at <= ?
                 ORDER BY priority DESC, updated_at ASC
@@ -325,8 +448,9 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.status,t.priority,t.attempts,
-                       t.next_retry_at,t.branch,t.last_error
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.source_path,t.status,t.priority,t.attempts,
+                       t.next_retry_at,t.branch,t.last_error,t.rejection_stage,t.rejection_error_class,
+                       t.rejected_at,t.retriable
                 FROM task_state t
                 WHERE t.status='running'
                   AND EXISTS (
@@ -342,8 +466,9 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.status,t.priority,t.attempts,
-                       t.next_retry_at,t.branch,t.last_error
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.source_path,t.status,t.priority,t.attempts,
+                       t.next_retry_at,t.branch,t.last_error,t.rejection_stage,t.rejection_error_class,
+                       t.rejected_at,t.retriable
                 FROM task_state t
                 WHERE t.status IN ('running','publish_pending')
                   AND EXISTS (
@@ -360,8 +485,9 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.status,t.priority,t.attempts,
-                       t.next_retry_at,t.branch,t.last_error
+                SELECT t.repo_id,t.task_id,t.spec_hash,t.source_sha,t.source_path,t.status,t.priority,t.attempts,
+                       t.next_retry_at,t.branch,t.last_error,t.rejection_stage,t.rejection_error_class,
+                       t.rejected_at,t.retriable
                 FROM task_state t
                 WHERE t.status IN ('running','publish_pending')
                   AND t.next_retry_at <= ?
