@@ -608,6 +608,8 @@ class MultiNodeExecutor:
             "max_sync_bytes": self.config.max_sync_bytes,
             "bundle_b64": bundle,
         }
+        if step.health is not None:
+            payload["health"] = {"path": step.health.path}
         _, response = http_json(
             node,
             "POST",
@@ -616,6 +618,33 @@ class MultiNodeExecutor:
             timeout=max(self.config.remote_request_timeout_seconds, 30),
         )
         return response
+
+    @staticmethod
+    def _mirror_remote_health(log_path: Path, payload: dict[str, Any]) -> None:
+        remote_health = payload.get("remote_health")
+        if not isinstance(remote_health, dict) or remote_health.get("status") != "ok":
+            return
+        raw_path = remote_health.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            return
+        relative = Path(raw_path)
+        if relative.is_absolute() or ".." in relative.parts:
+            return
+        root = (log_path.parent / "remote-health-worktree").resolve()
+        target = (root / relative).resolve()
+        if target != root and root not in target.parents:
+            return
+        payload_value = remote_health.get("payload")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(target.name + ".tmp")
+        temporary.write_text(
+            json.dumps(payload_value, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, target)
+        mtime = remote_health.get("mtime")
+        if isinstance(mtime, (int, float)):
+            os.utime(target, (float(mtime), float(mtime)))
 
     def _poll_remote(
         self,
@@ -650,6 +679,7 @@ class MultiNodeExecutor:
                 continue
 
             status = str(payload.get("status", "unknown"))
+            self._mirror_remote_health(log_path, payload)
             if status in {"accepted", "running", "starting"}:
                 time.sleep(self.config.remote_poll_seconds)
                 continue

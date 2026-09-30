@@ -152,38 +152,92 @@ class NodeAgentState:
         except Exception:
             return None
 
+    @staticmethod
+    def _remote_health(root: Path, request: dict[str, Any]) -> dict[str, Any] | None:
+        health = request.get("health")
+        if not isinstance(health, dict):
+            return None
+        raw_path = health.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            return None
+        relative = Path(raw_path)
+        if relative.is_absolute() or ".." in relative.parts:
+            return {
+                "path": raw_path,
+                "status": "invalid_path",
+                "error": "health path is unsafe",
+            }
+        workspace = (root / "workspace").resolve()
+        path = (workspace / relative).resolve()
+        if path != workspace and workspace not in path.parents:
+            return {
+                "path": raw_path,
+                "status": "invalid_path",
+                "error": "health path escapes workspace",
+            }
+        if not path.is_file():
+            return {"path": raw_path, "status": "missing"}
+        stat = path.stat()
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {
+                "path": raw_path,
+                "status": "unreadable",
+                "mtime": stat.st_mtime,
+                "error_class": type(exc).__name__,
+                "error": str(exc),
+            }
+        return {
+            "path": raw_path,
+            "status": "ok",
+            "mtime": stat.st_mtime,
+            "payload": payload,
+        }
+
+    def _attach_remote_health(
+        self,
+        payload: dict[str, Any],
+        root: Path,
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        remote_health = self._remote_health(root, request)
+        if remote_health is not None:
+            payload["remote_health"] = remote_health
+        return payload
+
     def job_status(self, job_id: str) -> dict[str, Any] | None:
         root = self.job_dir(job_id)
+        request = self._read_json(root / "request.json")
         result = self._read_json(root / "result.json")
         if result is not None:
             result = dict(result)
             result["status"] = "completed"
             result.setdefault("job_id", job_id)
             result.setdefault("node_id", self.node.id)
-            return result
-        request = self._read_json(root / "request.json")
+            return self._attach_remote_health(result, root, request or {})
         if request is None:
             return None
         launch = self._read_json(root / "launch.json") or {}
         process = self._read_json(root / "process.json") or {}
         pid = int(process.get("pid") or launch.get("pid") or 0)
         if _pid_alive(pid):
-            return {
+            return self._attach_remote_health({
                 "schema": 1,
                 "status": "running",
                 "job_id": job_id,
                 "node_id": self.node.id,
                 "pid": pid,
-            }
+            }, root, request)
         launched_at = float(launch.get("launched_at") or request.get("accepted_at") or 0)
         if launched_at and time.time() - launched_at < 15:
-            return {
+            return self._attach_remote_health({
                 "schema": 1,
                 "status": "starting",
                 "job_id": job_id,
                 "node_id": self.node.id,
                 "pid": pid or None,
-            }
+            }, root, request)
         timeout_seconds = max(1, int(request.get("timeout_seconds") or 3600))
         latest_activity = max(
             launched_at,
@@ -193,7 +247,7 @@ class NodeAgentState:
         )
         wait_until = launched_at + timeout_seconds + 30
         if time.time() < wait_until:
-            return {
+            return self._attach_remote_health({
                 "schema": 1,
                 "status": "running",
                 "job_id": job_id,
@@ -201,13 +255,13 @@ class NodeAgentState:
                 "pid": pid or None,
                 "detail": "waiting for remote runner result",
                 "last_activity_at": latest_activity or None,
-            }
-        return {
+            }, root, request)
+        return self._attach_remote_health({
             "schema": 1,
             "status": "lost",
             "job_id": job_id,
             "node_id": self.node.id,
-        }
+        }, root, request)
 
     def active_reservations(self) -> dict[str, dict[str, int]]:
         result: dict[str, dict[str, int]] = {}

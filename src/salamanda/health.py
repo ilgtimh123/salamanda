@@ -272,8 +272,14 @@ class HealthMonitor:
 
     def poll_once(self, *, force_publish: bool = False) -> HealthSnapshot:
         row = self.state.get_step(self.repo_id, self.task_id, self.step_id)
+        remote_worktree = self.attempt_root / "remote-health-worktree"
+        sample_worktree = (
+            remote_worktree
+            if _safe_health_path(remote_worktree, self.spec.path).is_file()
+            else self.worktree
+        )
         snapshot = sample_health(
-            worktree=self.worktree,
+            worktree=sample_worktree,
             spec=self.spec,
             started_at=self.started_at,
             previous_json=row.progress_json,

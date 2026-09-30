@@ -199,6 +199,66 @@ class ExactRemoteRunnerLaunchTests(unittest.TestCase):
             self.assertIsNotNone(status)
             self.assertEqual(status["status"], "lost")
 
+    def test_job_status_reports_remote_health_file(self):
+        token_name = "SALAMANDA_EXACT_RUNNER_TEST_TOKEN"
+        os.environ[token_name] = "test-token-value"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            node = NodeConfig(
+                id="win-test",
+                mode="remote-http",
+                endpoint="http://127.0.0.1:8781",
+                token_env=token_name,
+                os="windows",
+                capabilities=("cpu",),
+                cpu_cores=4,
+                ram_mb=8192,
+                reserve_ram_mb=0,
+                work_root=str(root / "node"),
+            )
+            cfg = SimpleNamespace(
+                execution=ExecutionConfig(
+                    nodes=(node,),
+                    max_bundle_bytes=4 * 1024 * 1024,
+                    max_sync_bytes=4 * 1024 * 1024,
+                )
+            )
+            state = NodeAgentState(cfg, node)
+            job_root = state.job_dir("remote-health-visible")
+            health_path = job_root / "workspace" / "reports" / "health.json"
+            health_path.parent.mkdir(parents=True)
+            health_path.write_text(
+                json.dumps({"processed": 4, "total": 74}),
+                encoding="utf-8",
+            )
+            now = time.time()
+            (job_root / "request.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "job_id": "remote-health-visible",
+                        "accepted_at": now,
+                        "timeout_seconds": 120,
+                        "health": {"path": "reports/health.json"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (job_root / "launch.json").write_text(
+                json.dumps({"pid": os.getpid(), "launched_at": now}),
+                encoding="utf-8",
+            )
+
+            status = state.job_status("remote-health-visible")
+
+            self.assertIsNotNone(status)
+            self.assertEqual(status["status"], "running")
+            self.assertEqual(status["remote_health"]["status"], "ok")
+            self.assertEqual(
+                status["remote_health"]["payload"],
+                {"processed": 4, "total": 74},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

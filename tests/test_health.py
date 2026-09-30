@@ -227,6 +227,49 @@ class HealthStateTests(unittest.TestCase):
             finally:
                 state.close()
 
+    def test_monitor_prefers_remote_health_mirror_for_remote_jobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worktree = root / "worktree"
+            worktree.mkdir()
+            attempt = root / "artifacts"
+            remote_health = attempt / "remote-health-worktree" / "runtime" / "progress.json"
+            remote_health.parent.mkdir(parents=True)
+            remote_health.write_text(
+                json.dumps({"processed": 4, "total": 74, "phase": "running"}),
+                encoding="utf-8",
+            )
+
+            state = StateDB(root / "state.sqlite3")
+            try:
+                state.upsert_discovered("r", "TASK-REMOTE-H", "hash", "agent/TASK-REMOTE-H")
+                state.sync_steps("r", "TASK-REMOTE-H", ("scan",))
+                state.claim_task("r", "TASK-REMOTE-H", 2)
+                state.mark_step_running("r", "TASK-REMOTE-H", "scan")
+                row = state.get_step("r", "TASK-REMOTE-H", "scan")
+                monitor = HealthMonitor(
+                    worktree=worktree,
+                    spec=spec(stale_after_seconds=300),
+                    state=state,
+                    repo_id="r",
+                    task_id="TASK-REMOTE-H",
+                    step_id="scan",
+                    attempt_root=attempt,
+                    started_at=row.started_at or 0,
+                )
+
+                snapshot = monitor.poll_once()
+
+                self.assertEqual(snapshot.health_status, "HEALTHY")
+                self.assertEqual(snapshot.progress, 4)
+                self.assertEqual(snapshot.total, 74)
+                self.assertEqual(snapshot.phase, "running")
+                persisted = state.get_step("r", "TASK-REMOTE-H", "scan")
+                self.assertEqual(persisted.health_status, "HEALTHY")
+                self.assertEqual(json.loads(persisted.progress_json)["progress"], 4)
+            finally:
+                state.close()
+
     def test_monitor_persists_status_publication_failure(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

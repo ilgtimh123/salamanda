@@ -410,6 +410,26 @@ class MultiNodeRuntimeIntegrationTests(unittest.TestCase):
         status = json.loads((jobs[0] / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(status["status"], "completed")
 
+    def test_remote_health_payload_is_mirrored_for_health_monitor(self):
+        log = self.root / "attempt" / "stdout.log"
+        payload = {
+            "remote_health": {
+                "path": "reports/progress.json",
+                "status": "ok",
+                "mtime": 200.0,
+                "payload": {"processed": 4, "total": 74},
+            }
+        }
+
+        MultiNodeExecutor._mirror_remote_health(log, payload)
+
+        mirrored = log.parent / "remote-health-worktree" / "reports" / "progress.json"
+        self.assertEqual(
+            json.loads(mirrored.read_text(encoding="utf-8")),
+            {"processed": 4, "total": 74},
+        )
+        self.assertEqual(mirrored.stat().st_mtime, 200.0)
+
 
 if __name__ == "__main__":
     unittest.main()
