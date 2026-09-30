@@ -120,6 +120,49 @@ class EnvironmentAuditTests(unittest.TestCase):
             self.assertTrue(ready["ok"])
             self.assertEqual(ready["blocking_count"], 0)
 
+    def test_python_getenv_reference_warns_but_does_not_block_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._repo(root)
+            task = parse_task(repo / ".agent" / "tasks" / "task.md")
+            cfg = make_cfg(
+                root,
+                (
+                    RuntimeProfile(name="default"),
+                    RuntimeProfile(name="vietsubword"),
+                ),
+            )
+
+            audit = audit_task_environment(cfg, repo, task)
+
+            self.assertTrue(audit["ok"])
+            self.assertEqual(audit["blocking_count"], 0)
+            warnings = {(item["type"], item["name"]) for item in audit["warnings"]}
+            self.assertIn(("unset_env", "VIETSUBWORD_TEST_VIDEOS"), warnings)
+
+    def test_python_environ_index_still_blocks_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._repo(root)
+            (repo / "scripts" / "run.py").write_text(
+                "import os\nvideo_dir = os.environ['VIETSUBWORD_TEST_VIDEOS']\n",
+                encoding="utf-8",
+            )
+            task = parse_task(repo / ".agent" / "tasks" / "task.md")
+            cfg = make_cfg(
+                root,
+                (
+                    RuntimeProfile(name="default"),
+                    RuntimeProfile(name="vietsubword"),
+                ),
+            )
+
+            audit = audit_task_environment(cfg, repo, task)
+
+            self.assertFalse(audit["ok"])
+            self.assertEqual(audit["blocking_count"], 1)
+            self.assertEqual(audit["blockers"][0]["name"], "VIETSUBWORD_TEST_VIDEOS")
+
     def test_python_env_with_default_is_warning_not_blocker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

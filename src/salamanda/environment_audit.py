@@ -274,14 +274,15 @@ def audit_task_environment(cfg: Config, repo_root: Path, task: TaskSpec) -> dict
             for ref in refs_by_file.get(path, _scan_source_file(repo_root, path)):
                 if env.get(ref.name, "").strip():
                     continue
+                blocking = ref.required and ref.kind != "python-get"
                 item = {
-                    "type": "missing_env" if ref.required else "unset_env",
+                    "type": "missing_env" if blocking else "unset_env",
                     "step": step.id,
                     "name": ref.name,
                     "source": ref.source,
                     "message": f"{ref.name} has no value for profile {step.profile!r}",
                 }
-                if ref.required:
+                if blocking:
                     blockers.append(item)
                 else:
                     warnings.append(item)
