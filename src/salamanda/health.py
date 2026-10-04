@@ -12,6 +12,10 @@ from .state import StateDB
 from .task import HealthSpec
 
 
+class StaleHealthMonitor(RuntimeError):
+    """A health monitor belongs to an execution attempt that is no longer current."""
+
+
 @dataclass(frozen=True)
 class HealthSnapshot:
     health_status: str
@@ -265,13 +269,31 @@ class HealthMonitor:
         self.attempt_root = attempt_root
         self.started_at = started_at
         self.publish_callback = publish_callback
+        initial = self.state.get_step(repo_id, task_id, step_id)
+        if initial.status != "running" or initial.attempts < 1:
+            raise RuntimeError(
+                "health monitor requires a running step attempt; "
+                f"status={initial.status!r} attempts={initial.attempts}"
+            )
+        self.expected_attempt = initial.attempts
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_publish_monotonic: float | None = None
         self._last_published_health: str | None = None
 
-    def poll_once(self, *, force_publish: bool = False) -> HealthSnapshot:
+    def _current_row(self):
         row = self.state.get_step(self.repo_id, self.task_id, self.step_id)
+        if row.status != "running" or row.attempts != self.expected_attempt:
+            self._stop.set()
+            raise StaleHealthMonitor(
+                "health monitor fenced from a newer/non-running attempt: "
+                f"expected_attempt={self.expected_attempt} "
+                f"current_attempt={row.attempts} status={row.status}"
+            )
+        return row
+
+    def poll_once(self, *, force_publish: bool = False) -> HealthSnapshot:
+        row = self._current_row()
         snapshot = sample_health(
             worktree=self.worktree,
             spec=self.spec,
@@ -280,14 +302,20 @@ class HealthMonitor:
         )
         payload = snapshot.to_dict()
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        self.state.update_step_health(
-            self.repo_id,
-            self.task_id,
-            self.step_id,
-            snapshot.health_status,
-            snapshot.heartbeat_at,
-            serialized,
-        )
+
+        # The attempt check and state write must be one critical section. Without
+        # this fence, a delayed monitor from attempt N can overwrite attempt N+1
+        # after a retry/recovery transition.
+        with self.state._lock:
+            self._current_row()
+            self.state.update_step_health(
+                self.repo_id,
+                self.task_id,
+                self.step_id,
+                snapshot.health_status,
+                snapshot.heartbeat_at,
+                serialized,
+            )
         _atomic_json(self.attempt_root / "health.json", payload)
 
         now_mono = time.monotonic()
@@ -298,10 +326,17 @@ class HealthMonitor:
         )
         if self.publish_callback is not None and (force_publish or status_changed or due):
             try:
+                # Publication is best-effort observability. Do not hold the
+                # global state lock across network/Git I/O: canonical execution
+                # state remains attempt-fenced, while remote status generation
+                # fencing is handled as a separate protocol concern.
+                self._current_row()
                 self.publish_callback(snapshot)
                 self._last_publish_monotonic = now_mono
                 self._last_published_health = snapshot.health_status
                 (self.attempt_root / "status_publish_error.txt").unlink(missing_ok=True)
+            except StaleHealthMonitor:
+                raise
             except Exception as exc:
                 (self.attempt_root / "status_publish_error.txt").write_text(
                     f"{type(exc).__name__}: {exc}\n",
@@ -313,6 +348,8 @@ class HealthMonitor:
         while not self._stop.is_set():
             try:
                 self.poll_once()
+            except StaleHealthMonitor:
+                return
             except Exception as exc:
                 (self.attempt_root / "health_monitor_error.txt").write_text(
                     f"{type(exc).__name__}: {exc}\n",
@@ -343,6 +380,9 @@ class HealthMonitor:
                 return
         try:
             self.poll_once(force_publish=True)
+        except StaleHealthMonitor:
+            # Expected if the step transitioned while the monitor was stopping.
+            return
         except Exception as exc:
             (self.attempt_root / "health_monitor_error.txt").write_text(
                 f"{type(exc).__name__}: {exc}\n",

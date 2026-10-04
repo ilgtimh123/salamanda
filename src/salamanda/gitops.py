@@ -28,6 +28,44 @@ def run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120, input_te
     return proc.stdout
 
 
+def _status_event_time(payload: dict) -> float | None:
+    health = payload.get("health")
+    if not isinstance(health, dict):
+        return None
+    value = health.get("observed_at")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _status_is_terminal(payload: dict) -> bool:
+    status = payload.get("task_status")
+    if not isinstance(status, str) or not status:
+        return False
+    return status not in {"running", "pending", "retry", "publish_pending"}
+
+
+def _status_payload_is_stale(existing: dict, incoming: dict) -> bool:
+    """Reject an older observability event before it can replace newer status.
+
+    `health.observed_at` is sampled before publication, so a delayed Git push
+    cannot make an old event look new merely because network I/O completed late.
+    Terminal task status also dominates any later-arriving `running` callback.
+    """
+
+    incoming_status = incoming.get("task_status")
+    if _status_is_terminal(existing) and incoming_status == "running":
+        return True
+
+    existing_time = _status_event_time(existing)
+    incoming_time = _status_event_time(incoming)
+    return (
+        existing_time is not None
+        and incoming_time is not None
+        and incoming_time < existing_time
+    )
+
+
 class GitRepo:
     def __init__(self, root: Path, url: str, branch: str, fetch_timeout: int = 120):
         self.root = root
@@ -174,6 +212,7 @@ class GitRepo:
     ) -> str:
         branch = f"status/{task_id}"
         clone = status_root / task_id
+        relative = f".agent/status/{task_id}.json"
         status_root.mkdir(parents=True, exist_ok=True)
 
         if not (clone / ".git").exists():
@@ -212,6 +251,33 @@ class GitRepo:
                 ["git", "rev-parse", f"origin/{branch}"],
                 cwd=clone,
             ).strip()
+            existing_proc = subprocess.run(
+                ["git", "show", f"origin/{branch}:{relative}"],
+                cwd=clone,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+                check=False,
+                env=os.environ.copy(),
+            )
+            if existing_proc.returncode == 0:
+                try:
+                    existing_payload = json.loads(existing_proc.stdout)
+                except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                    raise GitError(
+                        f"remote status payload is unreadable for {task_id}; refusing blind overwrite"
+                    ) from exc
+                if not isinstance(existing_payload, dict):
+                    raise GitError(
+                        f"remote status payload is not an object for {task_id}; refusing blind overwrite"
+                    )
+                if _status_payload_is_stale(existing_payload, payload):
+                    raise GitError(
+                        f"stale status publication refused for {task_id}: "
+                        f"incoming_event={_status_event_time(payload)!r} "
+                        f"remote_event={_status_event_time(existing_payload)!r}"
+                    )
 
         base_exists = subprocess.run(
             ["git", "cat-file", "-e", f"{base_ref}^{{commit}}"],
@@ -222,13 +288,12 @@ class GitRepo:
         start_ref = base_ref if base_exists else f"origin/{self.branch}"
         run(["git", "checkout", "--quiet", "-B", branch, start_ref], cwd=clone)
         run(["git", "clean", "-fd"], cwd=clone)
-        path = clone / ".agent" / "status" / f"{task_id}.json"
+        path = clone / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        relative = path.relative_to(clone).as_posix()
         run(["git", "add", "--", relative], cwd=clone)
         staged = subprocess.run(
             ["git", "diff", "--cached", "--quiet"], cwd=clone
